@@ -4,13 +4,18 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, parseSnapshot, type BoardRow, type Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const TEXT_MAX_BYTES = 65_536;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
+const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
+const DOSSIER_MAX_BYTES = 1_572_864;
+const BOARD_LIMITS = { max_rows: 4000, max_implied_usd: 100_000_000_000_000 };
+const SHOT_LIMITS = { min: 3, max: SCREENSHOT_CAPS.max, max_bytes: SCREENSHOT_CAPS.max_bytes, long_side: 1440, short_side: 800 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const EXTERNAL_URL = /^(?:https?:|\/\/)/i;
 
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
@@ -33,6 +38,196 @@ function copyFiles(from: string, to: string): string[] {
   return copied;
 }
 
+// ------------------------------------------------------------ post-write audit
+// The gate re-reads what is written, so after writing we re-read it too: board rows off the disk,
+// whole screenshots inside their pixel and byte bounds, the dashboard inside its caps and clean of
+// network references, and the dossier inside its size. Anything the audit refuses exits nonzero.
+
+/** A PNG or JPEG's pixel size from its header; null when the file is not a whole image of either kind. */
+function imageSize(path: string): { kind: 'png' | 'jpeg'; width: number; height: number } | null {
+  const b = readFileSync(path);
+  if (
+    b.length >= 33 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+    && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a
+    && b.readUInt32BE(12) === 0x49484452
+    && b.readUInt32BE(b.length - 12) === 0 && b.toString('latin1', b.length - 8, b.length - 4) === 'IEND'
+  ) return { kind: 'png', width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    let eoi = false;
+    for (let i = Math.max(2, b.length - 64); i < b.length - 1; i++) if (b[i] === 0xff && b[i + 1] === 0xd9) eoi = true;
+    if (!eoi) return null;
+    for (let i = 2; i + 9 < b.length;) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const marker = b[i + 1]!;
+      if (marker === 0xda) break;
+      const standalone = marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7);
+      const len = standalone ? 0 : b.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc)
+        return { kind: 'jpeg', width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      if (!standalone && len < 2) break;
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+/** Import-style specifiers in JavaScript that reach the network: import, export-from, require, dynamic import. */
+function jsExternalRefs(source: string): string[] {
+  const refs: string[] = [];
+  const specifier = /\b(?:import|export)\s+[\w*$ ,\n{}]*?\bfrom\s*['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\brequire\s*\(\s*['"]([^'"]+)['"]/g;
+  for (const m of source.matchAll(specifier)) {
+    const s = m.slice(1).find((v) => v !== undefined);
+    if (s !== undefined && EXTERNAL_URL.test(s)) refs.push(s);
+  }
+  return refs;
+}
+
+/** A CSS body (a file or a <style> block) that names a network address, comments aside; the address or null. */
+function cssExternalRef(source: string): string | null {
+  const body = source.replace(/\/\*[\s\S]*?\*\//g, '');
+  const m = body.match(/https?:\/\/[^\s'")]+/i) ?? body.match(/(?:url\(|@import)[^;)]*\/\/[^\s'")]*/i);
+  return m === null ? null : m[0];
+}
+
+/** Attribute values, <style> bodies and inline <script> imports in HTML that name a network address. */
+function htmlExternalRefs(source: string): string[] {
+  const body = source.replace(/<!--[\s\S]*?-->/g, '');
+  const refs: string[] = [];
+  for (const tag of body.matchAll(/<[a-zA-Z][^<>]*>/g)) {
+    for (const attr of tag[0].matchAll(/[\w-]+\s*=\s*("[^"]*"|'[^']*')/g)) {
+      const v = attr[1]!.slice(1, -1).trim();
+      if (/https?:\/\//i.test(v) || /^\/\//.test(v)) refs.push(v);
+    }
+  }
+  for (const m of body.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) {
+    const hit = cssExternalRef(m[1]!);
+    if (hit !== null) refs.push(hit);
+  }
+  for (const m of body.matchAll(/<script(?![^>]*\bsrc\b)[^>]*>([\s\S]*?)<\/script>/gi)) refs.push(...jsExternalRefs(m[1]!));
+  return refs;
+}
+
+interface AuditOutcome {
+  fails: string[];
+  summary: string;
+}
+
+/** Re-reads the written artifacts under `dir` and checks them against the gate's stated limits. */
+function auditOutput(dir: string, snapshot: Snapshot): AuditOutcome {
+  const fails: string[] = [];
+  const bySlug = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+  let rows: BoardRow[] | null = null;
+  try {
+    const doc = JSON.parse(readFileSync(join(dir, 'board.json'), 'utf8')) as { rows?: unknown };
+    if (typeof doc !== 'object' || doc === null || !Array.isArray(doc.rows)) fails.push('board.json has no rows array');
+    else rows = doc.rows as BoardRow[];
+  } catch {
+    fails.push('board.json is not JSON');
+  }
+  if (rows !== null) {
+    if (rows.length > BOARD_LIMITS.max_rows) fails.push(`board.json holds ${rows.length} rows, over the ${BOARD_LIMITS.max_rows} the gate allows`);
+    const issue = boardIssue(rows, snapshot);
+    if (issue !== null) fails.push(`board.json: ${issue}`);
+    const known = new Set(snapshot.protocols.map((p) => p.slug));
+    for (const r of rows) {
+      if (typeof r.slug !== 'string' || !known.has(r.slug)) { fails.push(`board.json holds a slug outside the snapshot: ${String(r.slug)}`); break; }
+      if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd > BOARD_LIMITS.max_implied_usd) { fails.push(`board.json: ${r.slug}'s implied value is not an integer inside the gate's cap`); break; }
+    }
+  }
+
+  try {
+    const text = readFileSync(join(dir, 'data.js'), 'utf8');
+    const data = (text.startsWith('window.RADAR=') ? JSON.parse(text.slice(13).trim().replace(/;$/, '')) : null) as { rows?: unknown; watchlist_size?: unknown } | null;
+    if (data === null || !Array.isArray(data.rows) || rows === null || data.rows.length !== rows.length) fails.push('data.js does not carry the board rows');
+    else if (data.watchlist_size !== snapshot.watchlist.length) fails.push('data.js watchlist size differs from the snapshot');
+  } catch {
+    fails.push('data.js does not parse');
+  }
+
+  const dash: { path: string; size: number }[] = [];
+  const dashRoot = join(dir, 'dashboard');
+  const stack = [''];
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(join(dashRoot, rel), { withFileTypes: true });
+    } catch {
+      fails.push(rel === '' ? 'dashboard/ cannot be read' : `dashboard/${rel} cannot be read`);
+      break;
+    }
+    for (const e of entries.sort((a, b) => bySlug(a.name, b.name))) {
+      const p = rel === '' ? e.name : `${rel}/${e.name}`;
+      if (e.isDirectory()) {
+        if (e.name.startsWith('.')) fails.push(`dashboard/${p} is a dot-directory`);
+        else stack.push(p);
+      } else if (e.isFile()) {
+        if (!IMAGE_NAME.test(e.name)) fails.push(`dashboard/${p}: a file's name is letters, digits and . _ -`);
+        else dash.push({ path: p, size: statSync(join(dashRoot, p)).size });
+      } else {
+        fails.push(`dashboard/${p} is not a regular file`);
+      }
+    }
+  }
+  const dashBytes = dash.reduce((n, f) => n + f.size, 0);
+  if (dash.length === 0) fails.push('dashboard/ holds no files');
+  if (dash.length > DASHBOARD_CAPS.max_files) fails.push(`dashboard/ holds ${dash.length} files, over the ${DASHBOARD_CAPS.max_files} allowed`);
+  if (dashBytes > DASHBOARD_CAPS.max_bytes) fails.push(`dashboard/ is ${dashBytes} bytes, over the ${DASHBOARD_CAPS.max_bytes} allowed`);
+  if (!dash.some((f) => f.path === 'index.html')) fails.push('dashboard/ has no index.html');
+  if (!dash.some((f) => f.path.endsWith('.css'))) fails.push('dashboard/ has no .css file');
+  if (!dash.some((f) => f.path.endsWith('.js'))) fails.push('dashboard/ has no .js file');
+  for (const f of dash) {
+    if (!/\.(?:html?|css|m?js)$/i.test(f.path)) continue;
+    const text = readFileSync(join(dashRoot, f.path), 'utf8');
+    let refs: string[];
+    if (/\.html?$/i.test(f.path)) refs = htmlExternalRefs(text);
+    else if (/\.css$/i.test(f.path)) { const hit = cssExternalRef(text); refs = hit === null ? [] : [hit]; }
+    else refs = jsExternalRefs(text);
+    if (refs.length > 0) fails.push(`dashboard/${f.path} names a network address in an import context: ${refs[0]}`);
+  }
+
+  const shotDir = join(dir, 'screenshots');
+  let shotNames: string[] | null = null;
+  try {
+    shotNames = readdirSync(shotDir, { withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith('.')).map((e) => e.name).sort(bySlug);
+  } catch {
+    fails.push('screenshots/ cannot be read');
+  }
+  if (shotNames !== null && (shotNames.length < SHOT_LIMITS.min || shotNames.length > SHOT_LIMITS.max))
+    fails.push(`screenshots/ holds ${shotNames.length} images, outside ${SHOT_LIMITS.min}-${SHOT_LIMITS.max}`);
+  const shotShapes = new Set<string>();
+  for (const name of shotNames ?? []) {
+    const path = join(shotDir, name);
+    const size = statSync(path).size;
+    if (size > SHOT_LIMITS.max_bytes) { fails.push(`screenshots/${name} is ${size} bytes, over the ${SHOT_LIMITS.max_bytes} allowed`); continue; }
+    const info = imageSize(path);
+    if (info === null) { fails.push(`screenshots/${name} is not a whole PNG or JPEG`); continue; }
+    const long = Math.max(info.width, info.height);
+    const short = Math.min(info.width, info.height);
+    if (long > SHOT_LIMITS.long_side || short < SHOT_LIMITS.short_side) {
+      fails.push(`screenshots/${name} is ${info.width}x${info.height}; the gate wants long side <= ${SHOT_LIMITS.long_side} and short side >= ${SHOT_LIMITS.short_side}`);
+    } else {
+      shotShapes.add(`${info.kind} ${info.width}x${info.height}`);
+    }
+  }
+
+  let dossierBytes = 0;
+  try {
+    dossierBytes = statSync(join(dir, 'dossier.json')).size;
+    if (dossierBytes > DOSSIER_MAX_BYTES) fails.push(`dossier.json is ${dossierBytes} bytes, over the ${DOSSIER_MAX_BYTES} the gate reads`);
+    const doc = JSON.parse(readFileSync(join(dir, 'dossier.json'), 'utf8')) as { schema?: unknown; images?: unknown; text?: unknown };
+    if (doc.schema !== 'makefun/dossier/v1') fails.push('dossier.json is not a makefun/dossier/v1 document');
+    if (!Array.isArray(doc.images) || doc.images.length !== (shotNames ?? []).length) fails.push('dossier.json image list does not match screenshots/');
+    if (typeof doc.text !== 'string' || Buffer.byteLength(doc.text, 'utf8') > TEXT_MAX_BYTES) fails.push('dossier.json text is missing or over its cap');
+  } catch {
+    fails.push('dossier.json cannot be read or is not JSON');
+  }
+
+  const summary = `board ${rows?.length ?? 0} rows; dashboard ${dash.length} files/${dashBytes} B clean; screenshots ${(shotNames ?? []).length} (${[...shotShapes].join(', ') || 'none'}); dossier ${dossierBytes} B`;
+  return { fails, summary };
+}
+
 const inputArg = arg('input', '/input');
 const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
 if (!existsSync(inputFile)) {
@@ -53,8 +248,8 @@ writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3 || shots.length > 4) {
-  process.stderr.write(`token radar: screenshots/ must hold 3 or 4 images, found ${shots.length}\n`);
+if (shots.length < SHOT_LIMITS.min || shots.length > SHOT_LIMITS.max) {
+  process.stderr.write(`token radar: screenshots/ must hold ${SHOT_LIMITS.min} or ${SHOT_LIMITS.max} images, found ${shots.length}\n`);
   process.exit(1);
 }
 for (const name of shots) {
@@ -68,12 +263,21 @@ writeFileSync(
   join(out, 'dossier.json'),
   buildDossier(out, {
     text_max_bytes: TEXT_MAX_BYTES,
-    screenshots: SCREENSHOT_CAPS,
-    dashboard: { max_files: 400, max_bytes: 4_194_304 },
+    screenshots: { max: SHOT_LIMITS.max, max_bytes: SHOT_LIMITS.max_bytes },
+    dashboard: DASHBOARD_CAPS,
   }),
 );
 
+const audit = auditOutput(out, snapshot);
+if (audit.fails.length > 0) {
+  for (const f of audit.fails) process.stderr.write(`token radar: output refused by post-write audit: ${f}\n`);
+  process.exit(1);
+}
+
+const boardSlugs = new Set(board.map((r) => r.slug));
+const covered = snapshot.watchlist.filter((s) => boardSlugs.has(s)).length;
 process.stdout.write(
-  `token radar: ${board.length} ranked pre-token rows; ${snapshot.watchlist.length}/${snapshot.watchlist.length} watchlist covered; ${radar.early_size} rows outside the watchlist\n` +
+  `token radar: ${board.length} ranked pre-token rows; ${covered}/${snapshot.watchlist.length} watchlist covered; ${radar.early_size} rows outside the watchlist\n` +
+  `token radar: audit clean — ${audit.summary}\n` +
   `token radar: wrote board.json, data.js, dashboard/, screenshots/ and dossier.json in ${out}\n`,
 );

@@ -53,15 +53,38 @@ export const MODEL: ModelConstants = {
   max_category_multiple: 1.1,
 };
 
-export const MODEL_VERSION = 'comparable-radar-2';
+export const MODEL_VERSION = 'comparable-radar-3';
 const DAY_MS = 86_400_000;
+
+/** One live-token protocol whose market cap backs a peer multiple: the receipt behind the number. */
+export interface ComparableRef {
+  slug: string;
+  name: string;
+  mcap_usd: number;
+  tvl_usd: number;
+  ratio: number;
+}
 
 export interface CategoryEvidence {
   category: string;
   comparables: number;
   median_ratio: number;
+  p25_ratio: number;
+  p75_ratio: number;
   shrunk_multiple: number;
+  shrunk_p25: number;
+  shrunk_p75: number;
+  global_median: number;
   weight: number;
+  examples: ComparableRef[];
+}
+
+/** The all-live-token cap/TVL quartiles every peer group shrinks toward. */
+export interface PeerBaseline {
+  comparables: number;
+  median_ratio: number;
+  p25_ratio: number;
+  p75_ratio: number;
 }
 
 export interface ModelPart {
@@ -73,7 +96,10 @@ export interface ModelPart {
   maturity_multiplier: number;
   scale_multiplier: number;
   reach_multiplier: number;
+  value_low_usd: number;
+  value_high_usd: number;
   confidence: 'high' | 'medium' | 'limited';
+  confidence_reasons: string[];
 }
 
 export interface BoardRow {
@@ -89,6 +115,7 @@ export interface BoardRow {
   gecko_id: string | null;
   symbol: string | null;
   token_status: 'pre-token';
+  on_watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
   model: ModelPart & { age_days: number | null };
@@ -106,7 +133,11 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  value_low_usd: number;
+  value_high_usd: number;
   confidence: 'high' | 'medium' | 'limited';
+  confidence_reasons: string[];
+  on_watchlist: boolean;
   evidence_group: string;
   category_multiple: number;
   comparable_count: number;
@@ -114,6 +145,8 @@ export interface RadarRow {
   maturity_multiplier: number;
   scale_multiplier: number;
   reach_multiplier: number;
+  farm_capital_usd: number;
+  farm_window_days: number;
   farm_steps: string[];
 }
 
@@ -121,6 +154,7 @@ export interface LiveRow {
   slug: string;
   name: string;
   category: string | null;
+  evidence_group: string;
   chains: string[];
   tvl_usd: number;
   mcap_usd: number | null;
@@ -141,6 +175,7 @@ export interface RadarData {
   rows: RadarRow[];
   live: LiveRow[];
   categories: CategoryEvidence[];
+  peer_baseline: PeerBaseline;
 }
 
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
@@ -193,9 +228,17 @@ function trimmedSorted(values: number[]): number[] {
 }
 
 function median(xs: number[]): number | null {
+  return quantile(xs, 0.5);
+}
+
+/** Linear-interpolated quantile on an ascending array, like the median's own rule. */
+function quantile(xs: number[], q: number): number | null {
   if (xs.length === 0) return null;
-  const mid = Math.floor(xs.length / 2);
-  return xs.length % 2 ? xs[mid]! : (xs[mid - 1]! + xs[mid]!) / 2;
+  const pos = (xs.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return xs[lo]!;
+  return xs[lo]! + (xs[hi]! - xs[lo]!) * (pos - lo);
 }
 
 function ratioOf(p: SnapshotProtocol): number | null {
@@ -218,43 +261,78 @@ export function evidenceGroup(category: string | null): string {
 }
 
 /** Build peer-group valuation evidence from the snapshot's live-token protocols. */
-export function categoryEvidence(snapshot: Snapshot, model: ModelConstants = MODEL): Map<string, CategoryEvidence> {
+export function categoryEvidence(snapshot: Snapshot, model: ModelConstants = MODEL): { groups: Map<string, CategoryEvidence>; baseline: PeerBaseline } {
   const live = snapshot.protocols.filter((p) => !isPreToken(p));
-  const globalMedian = median(trimmedSorted(live.map(ratioOf).filter((x): x is number => x !== null))) ?? 0.2;
-  const groups = new Map<string, number[]>();
+  const allRatios = trimmedSorted(live.map(ratioOf).filter((x): x is number => x !== null));
+  const globalMedian = median(allRatios) ?? 0.2;
+  const globalP25 = quantile(allRatios, 0.25) ?? globalMedian / 2;
+  const globalP75 = quantile(allRatios, 0.75) ?? globalMedian * 2;
+  const baseline: PeerBaseline = {
+    comparables: allRatios.length,
+    median_ratio: round4(globalMedian),
+    p25_ratio: round4(globalP25),
+    p75_ratio: round4(globalP75),
+  };
+  const groups = new Map<string, { ratio: number; p: SnapshotProtocol }[]>();
   for (const p of live) {
     const ratio = ratioOf(p);
     if (ratio === null) continue;
     const key = evidenceGroup(p.category);
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push(ratio);
+    groups.get(key)!.push({ ratio, p });
   }
   const out = new Map<string, CategoryEvidence>();
-  for (const [category, values] of groups) {
-    const xs = trimmedSorted(values);
+  for (const [category, entries] of groups) {
+    const xs = trimmedSorted(entries.map((e) => e.ratio));
     const med = median(xs);
     if (med === null) continue;
+    const p25 = quantile(xs, 0.25) ?? med;
+    const p75 = quantile(xs, 0.75) ?? med;
     const weight = Math.pow(xs.length / (xs.length + 4), 1.5);
-    const shrunk = globalMedian * (1 - weight) + med * weight;
+    const shrink = (v: number) => globalMedian * (1 - weight) + v * weight;
+    const examples = entries
+      .slice()
+      .sort((a, b) => (b.p.mcap_usd ?? 0) - (a.p.mcap_usd ?? 0) || a.p.slug.localeCompare(b.p.slug))
+      .slice(0, 5)
+      .map((e) => ({
+        slug: e.p.slug,
+        name: e.p.name,
+        mcap_usd: e.p.mcap_usd ?? 0,
+        tvl_usd: e.p.tvl_usd,
+        ratio: round4(e.ratio),
+      }));
     out.set(category, {
       category,
       comparables: xs.length,
       median_ratio: round4(med),
-      shrunk_multiple: round4(clamp(shrunk, model.min_category_multiple, model.max_category_multiple)),
+      p25_ratio: round4(p25),
+      p75_ratio: round4(p75),
+      shrunk_multiple: round4(clamp(shrink(med), model.min_category_multiple, model.max_category_multiple)),
+      shrunk_p25: round4(clamp(globalP25 * (1 - weight) + p25 * weight, 0.01, model.max_category_multiple)),
+      shrunk_p75: round4(clamp(globalP75 * (1 - weight) + p75 * weight, 0.01, model.max_category_multiple)),
+      global_median: round4(globalMedian),
       weight: round4(weight),
+      examples,
     });
   }
-  return out;
+  return { groups: out, baseline };
 }
 
-function categoryMultiple(category: string | null, evidence: Map<string, CategoryEvidence>, model: ModelConstants): { multiple: number; count: number } {
+function categoryMultiple(category: string | null, evidence: Map<string, CategoryEvidence>, model: ModelConstants, baseline: PeerBaseline): { multiple: number; lowRatio: number; highRatio: number; count: number } {
   const item = evidence.get(evidenceGroup(category));
-  if (!item) return { multiple: round4(clamp(0.2, model.min_category_multiple, model.max_category_multiple)), count: 0 };
-  return { multiple: item.shrunk_multiple, count: item.comparables };
+  if (!item) {
+    return {
+      multiple: round4(clamp(baseline.median_ratio, model.min_category_multiple, model.max_category_multiple)),
+      lowRatio: baseline.p25_ratio,
+      highRatio: baseline.p75_ratio,
+      count: 0,
+    };
+  }
+  return { multiple: item.shrunk_multiple, lowRatio: item.shrunk_p25, highRatio: item.shrunk_p75, count: item.comparables };
 }
 
 /** Score one protocol. The only hard-coded inputs are model constants, never protocol names. */
-export function impliedValue(p: SnapshotProtocol, asOf: string, evidence: Map<string, CategoryEvidence>, model: ModelConstants = MODEL): { implied: number; parts: ModelPart; age: number | null } {
+export function impliedValue(p: SnapshotProtocol, asOf: string, evidence: Map<string, CategoryEvidence>, model: ModelConstants = MODEL, baseline: PeerBaseline = { comparables: 0, median_ratio: 0.2, p25_ratio: 0.1, p75_ratio: 0.4 }): { implied: number; parts: ModelPart; age: number | null } {
   const age = ageDays(asOf, p.listed_at);
   const ageForModel = age ?? model.unknown_age_days;
   const growthPct = clamp(finite(p.change_7d, 0), model.growth_floor, model.growth_cap);
@@ -263,9 +341,20 @@ export function impliedValue(p: SnapshotProtocol, asOf: string, evidence: Map<st
   const reachMult = 1 + Math.min(Math.max(p.chains.length - 1, 0) * model.chain_step, model.max_chain_premium);
   const scalePosition = clamp(Math.log10(Math.max(p.tvl_usd, 5_000_000) / 5_000_000) / Math.log10(5_000_000_000 / 5_000_000), 0, 1);
   const scaleMult = 1 + model.max_scale_premium * scalePosition;
-  const cat = categoryMultiple(p.category, evidence, model);
+  const cat = categoryMultiple(p.category, evidence, model, baseline);
   const base = p.tvl_usd * cat.multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * reachMult * scaleMult));
+  const shape = growthMult * maturityMult * reachMult * scaleMult;
+  const implied = Math.max(1, Math.round(base * shape));
+  // The peer group's shrunk interquartile band, priced with the same adjustments: a range, not a point.
+  const low = Math.max(1, Math.min(implied, Math.round(p.tvl_usd * cat.lowRatio * shape)));
+  const high = Math.max(implied, Math.round(p.tvl_usd * cat.highRatio * shape));
+  const group = evidenceGroup(p.category);
+  const reasons: string[] = [];
+  if (cat.count === 0) reasons.push(`no live ${group} comparables; the multiple falls back to the all-token median ${baseline.median_ratio}x`);
+  else if (cat.count < 3) reasons.push(`only ${cat.count} live ${group} comparables; the multiple leans on the global median`);
+  else reasons.push(`${cat.count} live ${group} comparables back the ${cat.multiple}x peer multiple`);
+  reasons.push(age === null ? `no listing date; age assumed at ${model.unknown_age_days} days` : `tracked for ${age} days on DefiLlama`);
+  reasons.push(p.change_7d === null ? 'no 7-day TVL change reported; momentum treated as neutral' : `7-day TVL change of ${round4(p.change_7d)}% feeds momentum`);
   const confidence: ModelPart['confidence'] = cat.count >= 6 && age !== null && p.change_7d !== null ? 'high' : cat.count >= 3 && (age !== null || p.change_7d !== null) ? 'medium' : 'limited';
   return {
     implied,
@@ -279,7 +368,10 @@ export function impliedValue(p: SnapshotProtocol, asOf: string, evidence: Map<st
       maturity_multiplier: round4(maturityMult),
       scale_multiplier: round4(scaleMult),
       reach_multiplier: round4(reachMult),
+      value_low_usd: low,
+      value_high_usd: high,
       confidence,
+      confidence_reasons: reasons,
     },
   };
 }
@@ -296,12 +388,16 @@ function gasFor(chain: string): string {
   return '$1-5 of gas';
 }
 
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 2_000_000_000) return 400;
-  if (p.tvl_usd >= 500_000_000) return 250;
-  if (p.tvl_usd >= 100_000_000) return 150;
-  if (p.tvl_usd >= 25_000_000) return 100;
+function capitalForTvl(tvl: number): number {
+  if (tvl >= 2_000_000_000) return 400;
+  if (tvl >= 500_000_000) return 250;
+  if (tvl >= 100_000_000) return 150;
+  if (tvl >= 25_000_000) return 100;
   return 60;
+}
+
+function capitalFor(p: SnapshotProtocol): number {
+  return capitalForTvl(p.tvl_usd);
 }
 
 function holdDaysFor(age: number | null, change: number | null): number {
@@ -378,8 +474,13 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age, p.change_7d);
+  const activeDays = Math.min(8, Math.max(4, Math.round(hold / 7) + 1));
   const gas = gasFor(chain);
   const core = coreAction(p, capital, chain);
+  const momentum = p.change_7d === null ? ''
+    : p.change_7d >= 10 ? ` TVL is up ${round4(p.change_7d)}% in 7 days, so more wallets are likely competing for the same allocation — early continuous use matters more than size.`
+    : p.change_7d <= -10 ? ` TVL is down ${round4(p.change_7d)}% in 7 days; keep the position at the small end of your range and review the outflows weekly before adding.`
+    : '';
   return [
     {
       action: `Create a fresh farming wallet for ${p.name}, write down its address, and fund it only with the capital you can risk; keep the seed phrase offline and never reuse a wallet that holds treasury funds.`,
@@ -397,12 +498,17 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
       time: '10 minutes each week',
     },
     {
-      action: `Keep the position active for at least ${hold} days; longer continuous use is more legible than one large same-day transaction, and this window gives the protocol time to record more than one interaction.`,
+      action: `Keep the position active for at least ${hold} days; longer continuous use is more legible than one large same-day transaction, and this window gives the protocol time to record more than one interaction.${momentum}`,
       cost: `the $${capital} position remains exposed to protocol and market risk`,
       time: `${hold} days`,
     },
     {
-      action: `Once a week open the protocol's own app, documentation or points page from its verified site and record whether it publishes points, roles, quests or usage tiers; do not assume a token or an airdrop exists.`,
+      action: `Be active on at least ${activeDays} separate days inside the ${hold}-day window — a deposit, a claim, a small trade or a withdrawal each counts once; allocation programs that score wallets weight distinct days and repeated use over a single large deposit.`,
+      cost: `${gas} per active day, ${activeDays} days or more`,
+      time: `${activeDays} short sessions spread over the window`,
+    },
+    {
+      action: `Once a week open ${p.name}'s own app, documentation or points page from its verified site and record whether it publishes points, roles, quests or usage tiers; do not assume a token or an airdrop exists.`,
       cost: 'no transaction cost; never pay a third party claiming to unlock a reward',
       time: '5 minutes each week',
     },
@@ -419,9 +525,10 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   ].map(stepText);
 }
 
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; evidence: Map<string, CategoryEvidence> } {
-  const evidence = categoryEvidence(snapshot, model);
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; evidence: Map<string, CategoryEvidence>; baseline: PeerBaseline } {
+  const { groups: evidence, baseline } = categoryEvidence(snapshot, model);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const onWatchlist = new Set(snapshot.watchlist);
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
     const p = bySlug.get(slug);
@@ -431,12 +538,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): {
     if (!chosen.has(p.slug) && isIndependentPreToken(p)) chosen.set(p.slug, p);
   }
   const scored = [...chosen.values()].map((p) => {
-    const result = impliedValue(p, snapshot.as_of, evidence, model);
+    const result = impliedValue(p, snapshot.as_of, evidence, model, baseline);
     return { p, ...result };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return {
     evidence,
+    baseline,
     board: scored.map((s, i) => ({
       rank: i + 1,
       slug: s.p.slug,
@@ -450,6 +558,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): {
       gecko_id: s.p.gecko_id,
       symbol: s.p.symbol,
       token_status: 'pre-token',
+      on_watchlist: onWatchlist.has(s.p.slug),
       age_days: s.age,
       implied_value_usd: s.implied,
       model: { ...s.parts, age_days: s.age },
@@ -461,12 +570,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): {
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
     .filter((p) => !isPreToken(p))
-    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
+    .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || a.slug.localeCompare(b.slug))
     .slice(0, 32)
     .map((p) => ({
       slug: p.slug,
       name: p.name,
       category: p.category,
+      evidence_group: evidenceGroup(p.category),
       chains: p.chains,
       tvl_usd: p.tvl_usd,
       mcap_usd: p.mcap_usd,
@@ -487,7 +597,11 @@ function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    value_low_usd: row.model.value_low_usd,
+    value_high_usd: row.model.value_high_usd,
     confidence: row.model.confidence,
+    confidence_reasons: row.model.confidence_reasons,
+    on_watchlist: row.on_watchlist,
     evidence_group: evidenceGroup(row.category),
     category_multiple: row.model.category_multiple,
     comparable_count: row.model.comparable_count,
@@ -495,14 +609,16 @@ function radarRow(row: BoardRow): RadarRow {
     maturity_multiplier: row.model.maturity_multiplier,
     scale_multiplier: row.model.scale_multiplier,
     reach_multiplier: row.model.reach_multiplier,
+    farm_capital_usd: capitalForTvl(row.tvl_usd),
+    farm_window_days: holdDaysFor(row.age_days, row.change_7d),
     farm_steps: row.farm_steps,
   };
 }
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, evidence } = buildBoard(snapshot);
+  const { board, evidence, baseline } = buildBoard(snapshot);
   const live = liveRows(snapshot);
-  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const early = board.filter((r) => !r.on_watchlist).length;
   return {
     board,
     radar: {
@@ -518,6 +634,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       rows: board.map(radarRow),
       live,
       categories: [...evidence.values()].sort((a, b) => b.comparables - a.comparables || a.category.localeCompare(b.category)),
+      peer_baseline: baseline,
     },
   };
 }

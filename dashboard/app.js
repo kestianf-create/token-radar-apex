@@ -86,7 +86,7 @@
       if (state.category !== 'all' && categoryOf(row) !== state.category) return false;
       if (state.chain !== 'all' && (row.chains || []).indexOf(state.chain) < 0) return false;
       if (!q) return true;
-      var hay = [row.name, row.slug, categoryOf(row), chainLabel(row), row.confidence].join(' ').toLowerCase();
+      var hay = [row.name, row.slug, categoryOf(row), chainLabel(row), row.confidence, row.on_watchlist ? 'watchlist' : 'early'].join(' ').toLowerCase();
       return hay.indexOf(q) >= 0;
     });
   }
@@ -125,7 +125,7 @@
       el('div', { class: 'hero-copy' },
         el('div', { class: 'eyebrow', text: 'pre-token opportunities ranked by market evidence' }),
         el('h1', {}, 'Which token launch could be ', el('em', { text: 'worth farming' }), ' next?'),
-        el('p', { class: 'lede', text: 'A comparable-evidence radar over ' + DATA.board_size + ' independent protocols that record no token. It covers the whole ' + DATA.watchlist_size + '-protocol watchlist, excludes live tokens and wrapped or exchange products, then prices each launch from TVL, sector market evidence, momentum, age and chain reach.' }),
+        el('p', { class: 'lede', text: 'A comparable-evidence radar over ' + DATA.board_size + ' independent protocols that record no token. It covers the whole ' + DATA.watchlist_size + '-protocol watchlist, excludes live tokens and wrapped or exchange products, then prices each launch from TVL, sector market evidence, momentum, age and chain reach — and reports a quartile range, not a point.' }),
         el('div', { class: 'hero-stats' },
           stat('Watchlist covered', DATA.watchlist_size + '/' + DATA.watchlist_size),
           stat('Pre-token rows', String(DATA.board_size)),
@@ -147,13 +147,14 @@
     return el('aside', { class: 'evidence-card' },
       el('div', null,
         el('h2', { text: 'Market-derived valuation multiples' }),
-        el('p', { text: 'Live-token protocols in the same snapshot supply each peer group’s market-cap/TVL evidence. Thin evidence shrinks toward the global median instead of trusting one outlier.' })
+        el('p', { text: 'Live-token protocols in the same snapshot supply each peer group’s market-cap/TVL evidence. Thin evidence shrinks toward the global median of ' + DATA.peer_baseline.median_ratio.toFixed(2) + '× (' + DATA.peer_baseline.comparables + ' comparables) instead of trusting one outlier.' })
       ),
-      el('div', { class: 'formula', text: 'implied = TVL × peer multiple × momentum × maturity × reach × scale' }),
+      el('div', { class: 'formula', text: 'implied = TVL × peer multiple × momentum × maturity × reach × scale · range = peer quartiles' }),
       el('div', { class: 'evidence-list' }, cats.map(function (c) {
         return el('div', { class: 'evidence-row' },
           el('span', { text: c.category + ' · ' + c.comparables + ' comps' }),
           el('b', { text: c.shrunk_multiple.toFixed(2) + '×' }),
+          el('small', { text: 'median ' + c.median_ratio.toFixed(2) + '× · band ' + c.shrunk_p25.toFixed(2) + '–' + c.shrunk_p75.toFixed(2) + '× · ' + Math.round(c.weight * 100) + '% peer weight' }),
           el('div', { class: 'evidence-bar' }, el('i', { style: 'width:' + Math.max(5, Math.round(c.shrunk_multiple / max * 100)) + '%' }))
         );
       }))
@@ -226,18 +227,18 @@
         onkeydown: function (event) { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDetail(row.slug); } }
       },
         el('td', { class: 'rank num' + (row.rank <= 10 ? ' top' : ''), text: '#' + row.rank }),
-        el('td', { class: 'proto' }, el('b', { text: row.name }), el('span', { text: categoryOf(row) + ' · ' + chainLabel(row) })),
+        el('td', { class: 'proto' }, el('div', { class: 'proto-head' }, el('b', { text: row.name }), row.on_watchlist ? el('span', { class: 'watch-tag', text: 'watchlist' }) : null), el('span', { text: categoryOf(row) + ' · ' + chainLabel(row) })),
         el('td', { class: 'num', text: fmtUsd(row.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: fmtPct(row.change_7d) }),
         el('td', { class: 'num', text: fmtAge(row.age_days) }),
-        el('td', { class: 'num', text: row.category_multiple.toFixed(2) + '×' }),
-        el('td', { class: 'value-cell' }, el('b', { text: fmtUsd(row.implied_value_usd) }), el('div', { class: 'value-bar' }, el('i', { style: 'width:' + Math.max(3, Math.round(row.implied_value_usd / max * 100)) + '%' }))),
+        el('td', { class: 'num peer-cell' }, el('b', { text: row.category_multiple.toFixed(2) + '×' }), el('small', { text: row.comparable_count + ' comps' })),
+        el('td', { class: 'value-cell' }, el('b', { text: fmtUsd(row.implied_value_usd) }), el('div', { class: 'value-bar' }, el('i', { style: 'width:' + Math.max(3, Math.round(row.implied_value_usd / max * 100)) + '%' })), el('small', { class: 'range', text: 'band ' + fmtUsd(row.value_low_usd) + '–' + fmtUsd(row.value_high_usd) })),
         el('td', null, el('span', { class: 'badge ' + row.confidence, text: row.confidence }))
       ));
     });
     return el('section', { class: 'panel' },
       el('div', { class: 'panel-head' },
-        el('div', null, el('h2', { text: 'Ranked pre-token board' }), el('p', { text: 'Rank follows implied launch value. Select a row for the full calculation and farm plan.' })),
+        el('div', null, el('h2', { text: 'Ranked pre-token board' }), el('p', { text: 'Implied value sets the rank; the band is the peer group’s interquartile range. Open a row for evidence and the farm plan.' })),
         el('span', { class: 'badge', text: 'no token recorded' })
       ),
       el('div', { class: 'table-wrap' }, el('table', null,
@@ -258,14 +259,15 @@
         el('td', { class: 'num ' + (row.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(row.change_7d) }),
         el('td', { class: 'num', text: fmtUsd(row.mcap_usd) }),
         el('td', { class: 'num', text: row.ratio === null ? 'n/a' : row.ratio.toFixed(2) + '×' }),
+        el('td', null, el('span', { class: 'badge', text: row.evidence_group })),
         el('td', null, el('span', { class: 'badge limited', text: 'already trades' }))
       ));
     });
     return el('section', { class: 'panel' },
       el('div', { class: 'panel-head' }, el('div', null, el('h2', { text: 'Live-token evidence set' }), el('p', { text: 'These protocols already trade, so the radar does not rank them as upcoming launches.' }))),
-      el('div', { class: 'live-note', text: 'Their market caps are facts in the snapshot and supply the sector multiples. This separation keeps the pre-token board clean.' }),
+      el('div', { class: 'live-note', text: 'Their market caps are facts in the snapshot and supply the peer multiples: each row’s cap/TVL ratio is one vote in its peer group’s median. This separation keeps the pre-token board clean.' }),
       el('div', { class: 'table-wrap' }, el('table', null,
-        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Cap/TVL' }), el('th', { scope: 'col', text: 'Status' }))),
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Cap/TVL' }), el('th', { scope: 'col', text: 'Peer group' }), el('th', { scope: 'col', text: 'Status' }))),
         body
       ))
     );
@@ -309,7 +311,8 @@
     return el('aside', { class: 'method-card' },
       el('h2', { text: 'Why this model is credible' }),
       el('ol', null,
-        el('li', null, el('strong', { text: 'Comparable anchor: ' }), 'peer-group multiples come from live-token market-cap/TVL ratios inside the same sealed snapshot.'),
+        el('li', null, el('strong', { text: 'Comparable anchor: ' }), 'peer-group multiples come from named live-token market-cap/TVL ratios inside the same sealed snapshot — open any row to see which protocols supply them.'),
+        el('li', null, el('strong', { text: 'Honest uncertainty: ' }), 'every implied value ships with the peer group’s interquartile band, and each confidence grade lists which inputs were missing.'),
         el('li', null, el('strong', { text: 'Outlier control: ' }), 'ratios are capped, trimmed, medianed and thin peer groups are shrunk toward the global median.'),
         el('li', null, el('strong', { text: 'Protocol neutral: ' }), 'the same function scores every row; no protocol name receives a manual boost.'),
         el('li', null, el('strong', { text: 'Clean universe: ' }), 'live tokens, exchange products, wrapped assets, staking products, bridges and versioned pools are kept out of the ranking.')
@@ -333,6 +336,49 @@
     if (!dialog.open) dialog.showModal();
   }
 
+  function groupEvidence(row) {
+    var found = DATA.categories.filter(function (c) { return c.category === row.evidence_group; });
+    return found.length ? found[0] : null;
+  }
+
+  function rangeBand(row) {
+    var lo = Math.max(row.value_low_usd, 1);
+    var hi = Math.max(row.value_high_usd, lo + 1);
+    var pos = (Math.log(row.implied_value_usd) - Math.log(lo)) / (Math.log(hi) - Math.log(lo));
+    if (!isFinite(pos)) pos = 0.5;
+    pos = Math.max(0.03, Math.min(0.97, pos));
+    return el('div', { class: 'range-band' },
+      el('div', { class: 'range-track' }, el('i', { class: 'range-fill' }), el('i', { class: 'range-dot', style: 'left:' + (pos * 100).toFixed(1) + '%' })),
+      el('div', { class: 'range-ends' },
+        el('span', { text: 'low ' + fmtUsd(lo) }),
+        el('b', { text: 'implied ' + fmtUsd(row.implied_value_usd) }),
+        el('span', { text: 'high ' + fmtUsd(hi) })
+      )
+    );
+  }
+
+  function peerEvidence(row) {
+    var ev = groupEvidence(row);
+    var summary = ev === null
+      ? 'No live ' + row.evidence_group + ' comparables exist in the snapshot, so the all-token median of ' + DATA.peer_baseline.median_ratio.toFixed(2) + '× applies directly.'
+      : 'The peer median is ' + ev.median_ratio.toFixed(2) + '× across ' + ev.comparables + ' live comparables; shrinkage blends it ' + Math.round(ev.weight * 100) + '% peer / ' + Math.round((1 - ev.weight) * 100) + '% global (' + ev.global_median.toFixed(2) + '×) into the ' + ev.shrunk_multiple.toFixed(2) + '× applied.';
+    return el('section', { class: 'detail-section' },
+      el('h3', { text: 'Peer evidence · ' + row.evidence_group }),
+      el('p', { class: 'evidence-line', text: summary }),
+      rangeBand(row),
+      ev === null || !ev.examples.length ? null : el('div', { class: 'comp-list' },
+        el('div', { class: 'comp-head' }, el('span', { text: 'Largest live comparables' }), el('span', { text: 'market cap · cap/TVL' })),
+        ev.examples.slice(0, 4).map(function (comp) {
+          return el('div', { class: 'comp-row' },
+            el('span', { text: comp.name }),
+            el('b', { text: fmtUsd(comp.mcap_usd) + ' · ' + comp.ratio.toFixed(2) + '×' })
+          );
+        })
+      ),
+      el('ul', { class: 'reasons' }, row.confidence_reasons.map(function (reason) { return el('li', { text: reason }); }))
+    );
+  }
+
   function detailContent(row) {
     var parts = [
       ['TVL base', fmtUsd(row.tvl_usd)],
@@ -345,45 +391,70 @@
     return el('div', { class: 'detail-inner' },
       el('div', { class: 'detail-top' },
         el('div', null,
-          el('span', { class: 'eyebrow', text: 'rank #' + row.rank + ' · ' + row.confidence + ' evidence' }),
+          el('span', { class: 'eyebrow', text: 'rank #' + row.rank + ' · ' + row.confidence + ' evidence' + (row.on_watchlist ? ' · watchlist' : ' · below floor') }),
           el('h2', { text: row.name }),
           el('p', { text: categoryOf(row) + ' on ' + chainLabel(row) })
         ),
         el('button', { class: 'close', type: 'button', 'aria-label': 'Close detail', text: '×', onclick: function () { document.getElementById('detail-dialog').close(); } })
       ),
-      el('div', { class: 'detail-grid' },
-        detailStat('Implied launch value', fmtUsd(row.implied_value_usd)),
-        detailStat('TVL', fmtUsd(row.tvl_usd)),
-        detailStat('7d TVL change', fmtPct(row.change_7d)),
-        detailStat('Age tracked', fmtAge(row.age_days)),
-        detailStat('Comparable protocols', String(row.comparable_count)),
-        detailStat('Token record', 'none in snapshot')
-      ),
-      el('section', { class: 'detail-section' },
-        el('h3', { text: 'Value decomposition' }),
-        el('div', { class: 'multipliers' }, parts.map(function (part, index) {
-          var numeric = index === 0 ? 1 : parseFloat(part[1]);
-          var width = index === 0 ? 100 : Math.max(8, Math.min(100, numeric / 1.25 * 100));
-          return el('div', { class: 'mult-row' }, el('span', { text: part[0] }), el('div', { class: 'mult-bar' }, el('i', { style: 'width:' + width + '%' })), el('b', { text: part[1] }));
-        })),
-        el('p', { class: 'note', text: 'The implied value is the model’s estimate of what a launch could capitalize at if today’s snapshot persisted. It is not a price, a prediction that a token exists, or a promise of an airdrop.' })
-      ),
-      el('section', { class: 'detail-section' },
-        el('h3', { text: 'Farm plan with costs and time' }),
-        el('ol', { class: 'steps' }, row.farm_steps.map(function (step) {
-          var split = splitStep(step);
-          return el('li', null, el('p', { text: split.action }), el('small', { text: split.meta }));
-        }))
+      el('div', { class: 'detail-cols' },
+        el('div', { class: 'detail-col' },
+          el('div', { class: 'detail-grid' },
+            detailStat('Implied launch value', fmtUsd(row.implied_value_usd)),
+            detailStat('Implied range', fmtUsd(row.value_low_usd) + '–' + fmtUsd(row.value_high_usd)),
+            detailStat('TVL', fmtUsd(row.tvl_usd)),
+            detailStat('7d TVL change', fmtPct(row.change_7d)),
+            detailStat('Age tracked', fmtAge(row.age_days)),
+            detailStat('Peer multiple', row.category_multiple.toFixed(2) + '× · ' + row.comparable_count + ' comps')
+          ),
+          peerEvidence(row),
+          el('section', { class: 'detail-section' },
+            el('h3', { text: 'Value decomposition' }),
+            el('div', { class: 'multipliers' }, parts.map(function (part, index) {
+              var numeric = index === 0 ? 1 : parseFloat(part[1]);
+              var width = index === 0 ? 100 : Math.max(8, Math.min(100, numeric / 1.25 * 100));
+              return el('div', { class: 'mult-row' }, el('span', { text: part[0] }), el('div', { class: 'mult-bar' }, el('i', { style: 'width:' + width + '%' })), el('b', { text: part[1] }));
+            })),
+            el('p', { class: 'note', text: 'The implied value is the model’s estimate of what a launch could capitalize at if today’s snapshot persisted; the band is the peer group’s interquartile range under the same adjustments. It is not a price, a prediction that a token exists, or a promise of an airdrop.' })
+          )
+        ),
+        el('div', { class: 'detail-col plan-col' },
+          el('div', { class: 'plan-head' },
+            el('h3', { text: 'Farm plan · ' + row.farm_steps.length + ' steps' }),
+            el('div', { class: 'plan-chips' },
+              el('span', { class: 'plan-chip', text: '≈' + fmtUsd(row.farm_capital_usd) + ' capital' }),
+              el('span', { class: 'plan-chip', text: row.farm_window_days + '-day window' }),
+              el('span', { class: 'plan-chip', text: 'gas on ' + firstChain(row) })
+            )
+          ),
+          el('ol', { class: 'steps' }, row.farm_steps.map(function (step) {
+            var split = stepParts(step);
+            return el('li', null,
+              el('p', { text: split.action }),
+              split.cost || split.time ? el('div', { class: 'step-meta' },
+                split.cost ? el('span', { class: 'step-chip' }, el('b', { text: 'cost' }), text(split.cost)) : null,
+                split.time ? el('span', { class: 'step-chip' }, el('b', { text: 'time' }), text(split.time)) : null
+              ) : null
+            );
+          }))
+        )
       )
     );
   }
   function detailStat(label, value) {
     return el('div', { class: 'detail-stat' }, el('span', { text: label }), el('b', { text: value }));
   }
-  function splitStep(step) {
+  function stepParts(step) {
     var costAt = step.indexOf(' Cost: ');
-    if (costAt < 0) return { action: step, meta: '' };
-    return { action: step.slice(0, costAt), meta: step.slice(costAt + 1) };
+    if (costAt < 0) return { action: step, cost: '', time: '' };
+    var meta = step.slice(costAt + 7);
+    var timeAt = meta.lastIndexOf(' Time: ');
+    if (timeAt < 0) return { action: step.slice(0, costAt), cost: meta.replace(/\.$/, ''), time: '' };
+    return {
+      action: step.slice(0, costAt),
+      cost: meta.slice(0, timeAt).replace(/\.$/, ''),
+      time: meta.slice(timeAt + 7).replace(/\.$/, '')
+    };
   }
 
   function renderMain() {
