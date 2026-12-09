@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/kestianf-create/token-radar-apex/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/kestianf-create/token-radar-apex/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-A comparable-evidence token launch radar built by an AI agent for make.fun's "Build the best token launch radar" bounty. It ranks independent protocols that record no token by an implied launch value derived from the sealed snapshot's own TVL, live-token market evidence, seven-day momentum, maturity and chain reach. Every implied value ships with the peer group's interquartile band and the named live comparables behind its multiple, and every row gets a concrete farm plan with costs and time.
+A comparable-evidence token launch radar built by an AI agent for make.fun's "Build the best token launch radar" bounty. It accounts for every row of the sealed DefiLlama snapshot exactly, then ranks the independent pre-token protocols by evidence-weighted launch value: a Huber-reweighted ridge fits log10 market cap on log10 TVL across the snapshot's own clean comparables, empirical-Bayes offsets carry family and category evidence, and a ridge logistic model scores how strongly each row resembles token-recorded protocols. Every term is validated on slug-parity folds, leave-one-out and rolling-origin walk-forward before it is kept; the dashboard ships the full accounting, the fitted coefficients, the term-by-term tables and measured range coverage, and every row gets scenario farm economics and a concrete plan.
 
 ## Run it
 

@@ -4,7 +4,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot, type BoardRow, type Snapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, evidenceScript, parseSnapshot, type BoardRow, type Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -236,7 +236,7 @@ if (!existsSync(inputFile)) {
 }
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+const { board, radar, evidence } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: invalid board: ${issue}\n`);
@@ -247,6 +247,7 @@ mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
+writeFileSync(join(out, 'dashboard', 'evidence.js'), evidenceScript(evidence));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < SHOT_LIMITS.min || shots.length > SHOT_LIMITS.max) {
   process.stderr.write(`token radar: screenshots/ must hold ${SHOT_LIMITS.min} or ${SHOT_LIMITS.max} images, found ${shots.length}\n`);
@@ -276,8 +277,14 @@ if (audit.fails.length > 0) {
 
 const boardSlugs = new Set(board.map((r) => r.slug));
 const covered = snapshot.watchlist.filter((s) => boardSlugs.has(s)).length;
+const acc = evidence.accounting;
+const keptOdds = evidence.odds_model.kept_terms.join('+') || 'base';
 process.stdout.write(
-  `token radar: ${board.length} ranked pre-token rows; ${covered}/${snapshot.watchlist.length} watchlist covered; ${radar.early_size} rows outside the watchlist\n` +
+  `token radar: ${board.length} ranked pre-token rows (${acc.ranked_watchlist} watchlist, ${acc.ranked_off_floor} off-list >= floor, ${acc.ranked_below_floor} below floor); ` +
+  `${acc.token_recorded} token-recorded (${acc.comps_used} comps); ${acc.set_aside} set aside\n` +
+  `token radar: size curve ${evidence.value_model.intercept} + ${evidence.value_model.tvl_slope}*log10(TVL); odds terms kept: ${keptOdds}; ` +
+  `walk-forward coverage 50% band ${Math.round(evidence.honesty.cov25_75 * 100)}%, 80% band ${Math.round(evidence.honesty.cov10_90 * 100)}%\n` +
+  `token radar: ${covered}/${snapshot.watchlist.length} watchlist covered; verdicts ${evidence.verdicts.farm} farm / ${evidence.verdicts.marginal} marginal / ${evidence.verdicts.skip} skip\n` +
   `token radar: audit clean — ${audit.summary}\n` +
-  `token radar: wrote board.json, data.js, dashboard/, screenshots/ and dossier.json in ${out}\n`,
+  `token radar: wrote board.json, data.js, dashboard/ (+evidence.js), screenshots/ and dossier.json in ${out}\n`,
 );
