@@ -4,7 +4,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, evidenceScript, parseSnapshot, type BoardRow, type Snapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, evidenceGroup, parseSnapshot, type BoardRow, type LedgerRow, type Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -112,6 +112,39 @@ interface AuditOutcome {
   summary: string;
 }
 
+/** Re-derives a board row's implied value from the emitted fitted parameters alone — the same
+ * arithmetic the dashboard runs in the browser to verify the pipeline's printed values. */
+function reImplied(
+  r: { slug: string; category: string | null; chains: string[]; tvl_usd: number; change_7d: number | null; age_days: number | null },
+  vm: { spec: { growth: boolean; age: boolean; chains: boolean }; beta: number[]; family_offsets: Record<string, number>; category_offsets: Record<string, number>; recentre: number },
+  om: { spec: Record<string, boolean>; beta: number[]; means: number[]; stds: number[]; groups: string[]; fam_pos: Record<string, number>; unknown_age_days: number; mature_days: number; growth_clamp: number; clamp: [number, number] },
+): number {
+  const cl = (n: number, lo: number, hi: number) => Math.min(Math.max(n, lo), hi);
+  const gc = om.growth_clamp, ua = om.unknown_age_days, md = om.mature_days;
+  const g = r.change_7d ?? 0;
+  const f = [1, Math.log10(Math.max(r.tvl_usd, 1))];
+  if (vm.spec.growth) f.push(cl(g, -gc, gc) / gc);
+  if (vm.spec.age) f.push(Math.log1p(r.age_days ?? ua) / Math.log1p(md));
+  if (vm.spec.chains) f.push(Math.log1p(r.chains.length));
+  const pred = f.reduce((s, v, j) => s + v * (vm.beta[j] ?? 0), 0)
+    + (vm.family_offsets[evidenceGroup(r.category)] ?? 0)
+    + (vm.category_offsets[r.category ?? '(none)'] ?? 0) - vm.recentre;
+  const launch = Math.max(1, Math.round(Math.pow(10, pred)));
+  const a = Math.log1p(r.age_days ?? ua) / Math.log1p(md);
+  const feat: number[] = [];
+  if (om.spec['age']) feat.push(a);
+  if (om.spec['age2']) feat.push(a * a);
+  if (om.spec['size']) feat.push(Math.log10(Math.max(r.tvl_usd, 1)));
+  if (om.spec['growth']) feat.push(cl(g, -gc, gc) / gc);
+  if (om.spec['chains']) feat.push(Math.log1p(r.chains.length));
+  if (om.spec['famtok']) feat.push((om.fam_pos[(r.slug.split('-')[0] ?? r.slug).toLowerCase()] ?? 0) > 0 ? 1 : 0);
+  if (om.spec['family']) for (const grp of om.groups.slice(1)) feat.push(evidenceGroup(r.category) === grp ? 1 : 0);
+  const x = [1, ...feat.map((v, j) => (j < om.means.length ? (v - om.means[j]!) / om.stds[j]! : v))];
+  const eta = cl(x.reduce((s, v, j) => s + v * (om.beta[j] ?? 0), 0), -25, 25);
+  const o = cl(1 / (1 + Math.exp(-eta)), om.clamp[0], om.clamp[1]);
+  return Math.max(1, Math.round(launch * o));
+}
+
 /** Re-reads the written artifacts under `dir` and checks them against the gate's stated limits. */
 function auditOutput(dir: string, snapshot: Snapshot): AuditOutcome {
   const fails: string[] = [];
@@ -138,9 +171,55 @@ function auditOutput(dir: string, snapshot: Snapshot): AuditOutcome {
 
   try {
     const text = readFileSync(join(dir, 'data.js'), 'utf8');
-    const data = (text.startsWith('window.RADAR=') ? JSON.parse(text.slice(13).trim().replace(/;$/, '')) : null) as { rows?: unknown; watchlist_size?: unknown } | null;
+    const sep = '\nwindow.RADAR_EVIDENCE=';
+    const cut = text.indexOf(sep);
+    const data = (text.startsWith('window.RADAR=') && cut > 0
+      ? JSON.parse(text.slice(13, cut).trim().replace(/;$/, ''))
+      : null) as { rows?: BoardRow[] & { counterfactuals?: unknown }[]; watchlist_size?: unknown; ledger?: LedgerRow[] } | null;
+    const ev = (cut > 0 ? JSON.parse(text.slice(cut + sep.length).trim().replace(/;$/, '')) : null) as {
+      accounting?: import('./lib/model.ts').UniverseAccounting;
+      value_model?: Parameters<typeof reImplied>[1];
+      odds_model?: Parameters<typeof reImplied>[2];
+    } | null;
     if (data === null || !Array.isArray(data.rows) || rows === null || data.rows.length !== rows.length) fails.push('data.js does not carry the board rows');
-    else if (data.watchlist_size !== snapshot.watchlist.length) fails.push('data.js watchlist size differs from the snapshot');
+    else {
+      if (data.watchlist_size !== snapshot.watchlist.length) fails.push('data.js watchlist size differs from the snapshot');
+      const CF_KEYS = ['tvl_half_usd', 'tvl_double_usd', 'growth_down_usd', 'growth_up_usd', 'age_plus_usd'];
+      if (!data.rows.every((r) => r.counterfactuals && CF_KEYS.every((k) => Number.isFinite((r.counterfactuals as Record<string, number>)[k])))) {
+        fails.push('data.js rows lack finite counterfactual values');
+      }
+      const ledger = data.ledger;
+      if (!Array.isArray(ledger) || ledger.length !== snapshot.protocols.length) {
+        fails.push(`data.js ledger does not hold all ${snapshot.protocols.length} snapshot rows`);
+      } else {
+        const known = new Set(snapshot.protocols.map((p) => p.slug));
+        const lslugs = new Set(ledger.map((r) => r.slug));
+        if (lslugs.size !== ledger.length || ledger.some((r) => !known.has(r.slug))) fails.push('data.js ledger is not each snapshot slug exactly once');
+        const a = ev?.accounting;
+        if (a) {
+          const counts: Record<string, number> = {};
+          for (const r of ledger) counts[r.bucket] = (counts[r.bucket] ?? 0) + 1;
+          const pairs: [string, number][] = [
+            ['ranked_watchlist', a.ranked_watchlist], ['ranked_off_floor', a.ranked_off_floor], ['ranked_below_floor', a.ranked_below_floor],
+            ['comp', a.comps_used], ['recorded_no_cap', a.recorded_no_positive_cap], ['recorded_form', a.comps_excluded_form],
+            ['recorded_extreme', a.comps_extreme_ratio], ['aside_liquid_staking', a.aside_liquid_staking], ['aside_bridge', a.aside_bridge],
+            ['aside_exchange', a.aside_exchange], ['aside_versioned_wrapped', a.aside_versioned_wrapped],
+          ];
+          for (const [b, want] of pairs) if ((counts[b] ?? 0) !== want) { fails.push(`data.js ledger bucket ${b} is ${counts[b] ?? 0}, accounting says ${want}`); break; }
+        }
+      }
+      if (ev?.value_model && ev.odds_model && Array.isArray(ev.odds_model.beta) && Array.isArray(ev.value_model.beta)) {
+        let misses = 0, maxDev = 0;
+        for (const r of data.rows) {
+          const v = reImplied(r, ev.value_model, ev.odds_model);
+          const dev = Math.abs(v - r.implied_value_usd);
+          if (dev > 0) misses++;
+          if (dev > maxDev) maxDev = dev;
+        }
+        if (misses > 0) fails.push(`emitted model params re-derive only ${data.rows.length - misses}/${data.rows.length} implied values (max deviation $${maxDev})`);
+      } else fails.push('data.js evidence lacks the fitted model parameters the dashboard re-derives from');
+    }
+    if (ev === null || ev.accounting === undefined) fails.push('data.js does not carry the evidence block');
   } catch {
     fails.push('data.js does not parse');
   }
@@ -245,9 +324,8 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
+writeFileSync(join(out, 'data.js'), dataScript(radar, evidence));
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-writeFileSync(join(out, 'dashboard', 'evidence.js'), evidenceScript(evidence));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < SHOT_LIMITS.min || shots.length > SHOT_LIMITS.max) {
   process.stderr.write(`token radar: screenshots/ must hold ${SHOT_LIMITS.min} or ${SHOT_LIMITS.max} images, found ${shots.length}\n`);
@@ -286,5 +364,5 @@ process.stdout.write(
   `walk-forward coverage 50% band ${Math.round(evidence.honesty.cov25_75 * 100)}%, 80% band ${Math.round(evidence.honesty.cov10_90 * 100)}%\n` +
   `token radar: ${covered}/${snapshot.watchlist.length} watchlist covered; verdicts ${evidence.verdicts.farm} farm / ${evidence.verdicts.marginal} marginal / ${evidence.verdicts.skip} skip\n` +
   `token radar: audit clean — ${audit.summary}\n` +
-  `token radar: wrote board.json, data.js, dashboard/ (+evidence.js), screenshots/ and dossier.json in ${out}\n`,
+  `token radar: ledger ${radar.ledger.length}/${snapshot.protocols.length} rows bucketed once; wrote board.json, data.js (radar + evidence), dashboard/, screenshots/ and dossier.json in ${out}\n`,
 );

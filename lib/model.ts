@@ -725,6 +725,74 @@ function evalOddsVariant(rows: OddsPopRow[], spec: OddsSpec): OddsMetrics {
 
 const NO_ODDS_TERMS: OddsSpec = { age: false, age2: false, size: false, growth: false, famtok: false, family: false, chains: false };
 
+// ---------------------------------------------------------------- ledger classification
+
+/** Why a token-recorded row is not a usable comp — the first failing form test, in check order. */
+function formReason(p: SnapshotProtocol): string {
+  const c = p.category ?? '';
+  if (EXCLUDED_CATEGORIES.has(c)) return `${c.toLowerCase()} category`;
+  if (VERSIONED.test(p.name)) return 'versioned release name';
+  if (WRAPPED_WORD.test(p.name)) return 'wrapped/staked name';
+  if (EXCHANGE_PREFIX.test(p.name)) return 'exchange-issued name';
+  return 'non-independent form';
+}
+
+const ASIDE_REASON: Record<ReturnType<typeof setAsideBucket>, string> = {
+  liquid_staking: 'pre-token, but a liquid staking/restaking product — never ranked',
+  bridge: 'pre-token, but a bridge — never ranked',
+  exchange: 'pre-token, but an exchange-issued product — never ranked',
+  versioned_wrapped: 'pre-token, but a versioned/wrapped release — never ranked',
+};
+
+const LEDGER_BUCKET_ORDER: LedgerBucket[] = [
+  'ranked_watchlist', 'ranked_off_floor', 'ranked_below_floor',
+  'comp', 'recorded_no_cap', 'recorded_form', 'recorded_extreme',
+  'aside_liquid_staking', 'aside_bridge', 'aside_exchange', 'aside_versioned_wrapped',
+];
+
+/** Every snapshot row, once: its bucket under the exact same rules the accounting counts, a
+ * one-line reason, and its board rank when it was ranked. */
+export function universeLedger(snapshot: Snapshot, rankBySlug: Map<string, number>): LedgerRow[] {
+  const floorTxt = `$${Math.round(snapshot.floor_usd / 1e6)}M`;
+  const rows: LedgerRow[] = snapshot.protocols.map((p) => {
+    const base = {
+      slug: p.slug, name: p.name, category: p.category, chains: p.chains,
+      tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd, change_7d: p.change_7d,
+      listed_at: p.listed_at, age_days: ageDays(snapshot.as_of, p.listed_at),
+      rank: rankBySlug.get(p.slug) ?? null,
+    };
+    if (isIndependentPreToken(p)) {
+      if (snapshot.watchlist.includes(p.slug)) {
+        return { ...base, bucket: 'ranked_watchlist' as const, reason: 'on the snapshot watchlist · independent pre-token' };
+      }
+      if (p.tvl_usd >= snapshot.floor_usd) {
+        return { ...base, bucket: 'ranked_off_floor' as const, reason: `independent pre-token · TVL at or above the ${floorTxt} floor` };
+      }
+      return { ...base, bucket: 'ranked_below_floor' as const, reason: `independent pre-token · below the ${floorTxt} floor` };
+    }
+    if (isPreToken(p)) {
+      const b = setAsideBucket(p);
+      return { ...base, bucket: `aside_${b}` as LedgerBucket, reason: ASIDE_REASON[b] };
+    }
+    if (p.mcap_usd === null || p.mcap_usd <= 0) {
+      return { ...base, bucket: 'recorded_no_cap' as const, reason: 'records a token but no positive market cap — cannot price a comp' };
+    }
+    if (!isIndependentForm(p)) {
+      return { ...base, bucket: 'recorded_form' as const, reason: `records a token · ${formReason(p)} — not a like-for-like comp` };
+    }
+    const ratio = p.mcap_usd / p.tvl_usd;
+    if (!(Number.isFinite(ratio) && ratio > 0 && ratio < 10)) {
+      return { ...base, bucket: 'recorded_extreme' as const, reason: `records a token · cap/TVL ×${round4(ratio)} outside 0–10 — excluded comp` };
+    }
+    return { ...base, bucket: 'comp' as const, reason: `priced comp · cap/TVL ×${round4(ratio)}` };
+  });
+  const order = new Map(LEDGER_BUCKET_ORDER.map((b, i) => [b, i]));
+  rows.sort((a, b) => (order.get(a.bucket)! - order.get(b.bucket)!)
+    || ((a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER))
+    || (b.tvl_usd - a.tvl_usd) || a.slug.localeCompare(b.slug));
+  return rows;
+}
+
 // ---------------------------------------------------------------- farm economics
 
 export type Verdict = 'FARM' | 'MARGINAL' | 'SKIP';
@@ -1032,6 +1100,16 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+/** Per-row counterfactuals: implied expected value under one perturbation at a time, priced by
+ * the final fitted value and odds models exactly like the baseline. */
+export interface Counterfactuals {
+  tvl_half_usd: number;
+  tvl_double_usd: number;
+  growth_down_usd: number;
+  growth_up_usd: number;
+  age_plus_usd: number;
+}
+
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -1067,6 +1145,7 @@ export interface RadarRow {
   hours: number;
   net_per_hour_usd: number;
   verdict: Verdict;
+  counterfactuals: Counterfactuals;
   farm_steps: string[];
 }
 
@@ -1102,6 +1181,28 @@ export interface GroupEvidence {
   examples: ComparableRef[];
 }
 
+/** The bucket every one of the snapshot's rows lands in exactly once — the same split
+ * evidence.accounting counts, so a ledger sum reconciles to it field for field. */
+export type LedgerBucket =
+  | 'ranked_watchlist' | 'ranked_off_floor' | 'ranked_below_floor'
+  | 'comp' | 'recorded_no_cap' | 'recorded_form' | 'recorded_extreme'
+  | 'aside_liquid_staking' | 'aside_bridge' | 'aside_exchange' | 'aside_versioned_wrapped';
+
+export interface LedgerRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  mcap_usd: number | null;
+  change_7d: number | null;
+  listed_at: string | null;
+  age_days: number | null;
+  bucket: LedgerBucket;
+  reason: string;
+  rank: number | null;
+}
+
 export interface RadarData {
   as_of: string;
   source: string;
@@ -1112,9 +1213,11 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  ledger_size: number;
   rows: RadarRow[];
   live: LiveRow[];
   groups: GroupEvidence[];
+  ledger: LedgerRow[];
 }
 
 export interface RadarEvidence {
@@ -1125,11 +1228,13 @@ export interface RadarEvidence {
   value_model: {
     comps: number;
     features: string[];
+    spec: { growth: boolean; age: boolean; chains: boolean };
     ridge_lambda: number;
     huber_iterations: number;
     huber_cutoff: number;
     intercept: number;
     tvl_slope: number;
+    beta: number[];
     family_prior: number;
     category_prior: number;
     recentre: number;
@@ -1142,6 +1247,17 @@ export interface RadarEvidence {
     population: number;
     positives: number;
     base_rate: number;
+    spec: OddsSpec;
+    beta: number[];
+    means: number[];
+    stds: number[];
+    groups: string[];
+    fam_pos: Record<string, number>;
+    names: string[];
+    unknown_age_days: number;
+    mature_days: number;
+    growth_clamp: number;
+    clamp: [number, number];
     wf_train_frac: number;
     wf_block: number;
     wf_origins: number;
@@ -1164,6 +1280,8 @@ export interface RadarEvidence {
     ranks_monotonic: boolean;
     watchlist_covered: number;
     watchlist_size: number;
+    ledger_rows: number;
+    ledger_unique: number;
     implied_sum_usd: number;
     checksum: string;
   };
@@ -1210,6 +1328,13 @@ function liveRows(snapshot: Snapshot): LiveRow[] {
 function recordOf(map: Map<string, number>): Record<string, number> {
   const o: Record<string, number> = {};
   for (const [k, v] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) o[k] = round4(v);
+  return o;
+}
+
+/** Same shape as recordOf but full precision — the browser re-derives values from these exactly. */
+function recordOfRaw(map: Map<string, number>): Record<string, number> {
+  const o: Record<string, number> = {};
+  for (const [k, v] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) o[k] = v;
   return o;
 }
 
@@ -1315,6 +1440,23 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   });
   scored.sort((a, b) => b.implied - a.implied || a.p.slug.localeCompare(b.p.slug));
 
+  // Counterfactuals: re-price each row through the same fitted models with one input moved.
+  const counterfactualOf = (s: { p: SnapshotProtocol; age: number | null }): Counterfactuals => {
+    const price = (p: SnapshotProtocol, age: number | null): number => {
+      const launch = Math.max(1, Math.round(Math.pow(10, predictLogCap(valueFit, p, age))));
+      const odds = clamp(predictTokenOdds(oddsFit, p, age), 0.03, 0.97);
+      return Math.max(1, Math.round(launch * odds));
+    };
+    const growth = s.p.change_7d ?? 0;
+    return {
+      tvl_half_usd: price({ ...s.p, tvl_usd: s.p.tvl_usd / 2 }, s.age),
+      tvl_double_usd: price({ ...s.p, tvl_usd: s.p.tvl_usd * 2 }, s.age),
+      growth_down_usd: price({ ...s.p, change_7d: growth - 20 }, s.age),
+      growth_up_usd: price({ ...s.p, change_7d: growth + 20 }, s.age),
+      age_plus_usd: price(s.p, (s.age ?? UNKNOWN_AGE_DAYS) + 365),
+    };
+  };
+
   const boot = bootstrapRanks(
     comps,
     scored.map((s) => ({ p: s.p, age: s.age, odds: s.odds })),
@@ -1325,7 +1467,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const exitDropPct = exitWeeklyDropPct(snapshot);
   const looPreds = looCompPredictions(comps, asOf, FINAL_VALUE_SPEC);
 
+  const cfBySlug = new Map<string, Counterfactuals>();
   const board: BoardRow[] = scored.map((s, i) => {
+    cfBySlug.set(s.p.slug, counterfactualOf(s));
     const band = (q: number) => Math.max(1, Math.round(Math.pow(10, s.predLog + q)));
     const econ = farmEconomics(s.p, s.implied);
     const rr = boot.get(s.p.slug) ?? { p10: i + 1, p90: i + 1 };
@@ -1413,6 +1557,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     else verdicts.skip++;
   }
   const boardSlugs = new Set(board.map((r) => r.slug));
+  const ledger = universeLedger(snapshot, new Map(board.map((r) => [r.slug, r.rank])));
 
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -1424,6 +1569,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    ledger_size: ledger.length,
     rows: board.map((r) => ({
       rank: r.rank, slug: r.slug, name: r.name, category: r.category, chains: r.chains,
       tvl_usd: r.tvl_usd, change_7d: r.change_7d, listed_at: r.listed_at, age_days: r.age_days,
@@ -1437,10 +1583,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       benchmark_carry_usd: r.econ.benchmark_carry_usd,
       net_after_fees_usd: r.econ.net_after_fees_usd, net_after_benchmark_usd: r.econ.net_after_benchmark_usd,
       hours: r.econ.hours, net_per_hour_usd: r.econ.net_per_hour_usd,
-      verdict: r.econ.verdict, farm_steps: r.farm_steps,
+      verdict: r.econ.verdict, counterfactuals: cfBySlug.get(r.slug)!, farm_steps: r.farm_steps,
     })),
     live,
     groups,
+    ledger,
   };
 
   const keptOdds = ODDS_TERM_ORDER.filter((t) => t.term !== 'base' && finalOddsSpec[t.key]).map((t) => t.term);
@@ -1452,16 +1599,19 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     value_model: {
       comps: comps.length,
       features: VALUE_FEATURES.slice(0, 2 + (FINAL_VALUE_SPEC.growth ? 1 : 0) + (FINAL_VALUE_SPEC.age ? 1 : 0) + (FINAL_VALUE_SPEC.chains ? 1 : 0)),
+      spec: { growth: FINAL_VALUE_SPEC.growth, age: FINAL_VALUE_SPEC.age, chains: FINAL_VALUE_SPEC.chains },
       ridge_lambda: RIDGE_LAMBDA,
       huber_iterations: HUBER_ITERATIONS,
       huber_cutoff: round4(valueFit.cutoff),
-      intercept: round4(valueFit.beta[0] ?? 0),
-      tvl_slope: round4(valueFit.beta[1] ?? 0),
+      // full precision — the dashboard re-derives every launch value from these and reports the match
+      intercept: valueFit.beta[0] ?? 0,
+      tvl_slope: valueFit.beta[1] ?? 0,
+      beta: valueFit.beta,
       family_prior: FAMILY_PRIOR_N,
       category_prior: CATEGORY_PRIOR_N,
-      recentre: round4(valueFit.recentre),
-      family_offsets: recordOf(valueFit.famOffset),
-      category_offsets: recordOf(valueFit.catOffset),
+      recentre: valueFit.recentre,
+      family_offsets: recordOfRaw(valueFit.famOffset),
+      category_offsets: recordOfRaw(valueFit.catOffset),
       residual_quantiles: {
         q10: round4(valueFit.residQ.q10), q25: round4(valueFit.residQ.q25), q50: round4(valueFit.residQ.q50),
         q75: round4(valueFit.residQ.q75), q90: round4(valueFit.residQ.q90),
@@ -1472,6 +1622,18 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       population: pop.length,
       positives: pop.filter((r) => r.y === 1).length,
       base_rate: round4(pop.filter((r) => r.y === 1).length / Math.max(pop.length, 1)),
+      // full fitted fit — the dashboard re-derives every token-odds and implied value from this
+      spec: finalOddsSpec,
+      beta: oddsFit.beta,
+      means: oddsFit.means,
+      stds: oddsFit.stds,
+      groups: oddsFit.groups,
+      fam_pos: recordOf(oddsFit.famPos),
+      names: oddsFit.names,
+      unknown_age_days: UNKNOWN_AGE_DAYS,
+      mature_days: MATURE_DAYS,
+      growth_clamp: GROWTH_CLAMP,
+      clamp: [0.03, 0.97],
       wf_train_frac: ODDS_WF_TRAIN_FRAC,
       wf_block: ODDS_WF_BLOCK,
       wf_origins: Math.ceil((pop.length - Math.floor(pop.length * ODDS_WF_TRAIN_FRAC)) / ODDS_WF_BLOCK),
@@ -1494,6 +1656,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ranks_monotonic: board.every((r, i) => r.rank === i + 1),
       watchlist_covered: snapshot.watchlist.filter((s) => boardSlugs.has(s)).length,
       watchlist_size: snapshot.watchlist.length,
+      ledger_rows: ledger.length,
+      ledger_unique: new Set(ledger.map((r) => r.slug)).size,
       implied_sum_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
       checksum: boardChecksum(board),
     },
@@ -1555,10 +1719,6 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   return null;
 }
 
-export function dataScript(radar: RadarData): string {
-  return `window.RADAR=${JSON.stringify(radar)};\n`;
-}
-
-export function evidenceScript(evidence: RadarEvidence): string {
-  return `window.RADAR_EVIDENCE=${JSON.stringify(evidence)};\n`;
+export function dataScript(radar: RadarData, evidence: RadarEvidence): string {
+  return `window.RADAR=${JSON.stringify(radar)};\nwindow.RADAR_EVIDENCE=${JSON.stringify(evidence)};\n`;
 }
