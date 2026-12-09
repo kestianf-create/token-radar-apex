@@ -11,6 +11,8 @@
   var state = { q: '', category: 'all', chain: 'all', tab: 'pre', sort: 'rank', dir: 1, selected: null };
   var money = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
   var oneDecimal = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
+  var isApple = /Mac|iPhone|iPad|iPod/.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''));
+  var searchHint = isApple ? '⌘K' : 'Ctrl K';
 
   function fmtUsd(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
@@ -164,7 +166,7 @@
   function controls() {
     var categories = unique(DATA.rows.map(categoryOf));
     var chains = unique(DATA.rows.reduce(function (all, row) { return all.concat(row.chains || []); }, []));
-    var search = el('input', { type: 'search', id: 'q', value: state.q, placeholder: 'Search protocol, chain, confidence…', 'aria-label': 'Search protocols' });
+    var search = el('input', { type: 'search', id: 'q', value: state.q, placeholder: 'Search protocol, chain, confidence…', 'aria-label': 'Search protocols', 'aria-keyshortcuts': 'Control+K Meta+K', title: 'Focus search with ' + searchHint });
     search.addEventListener('input', function () {
       state.q = search.value;
       writeHash();
@@ -179,7 +181,8 @@
     var cat = selectControl('category', 'All categories', categories, state.category);
     var chain = selectControl('chain', 'All chains', chains, state.chain);
     return el('div', { class: 'controls' },
-      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
+      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }),
+        el('div', { class: 'search-wrap' }, search, el('kbd', { class: 'search-hint', 'aria-hidden': 'true', text: searchHint }))),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), cat),
       el('div', { class: 'field' }, el('label', { for: 'chain', text: 'Chain' }), chain),
       el('div', { class: 'field' }, el('span', { text: 'Token status' }), el('div', { class: 'tabs' },
@@ -469,6 +472,17 @@
       if (row) setTimeout(function () { openDetail(row.slug); }, 0);
     }
   }
+
+  document.addEventListener('keydown', function (event) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    if (event.key !== 'k' && event.key !== 'K') return;
+    if (document.querySelector('dialog[open]')) return;
+    var search = document.getElementById('q');
+    if (!search) return;
+    event.preventDefault();
+    search.focus();
+    search.select();
+  });
 
   readHash();
   renderMain();
