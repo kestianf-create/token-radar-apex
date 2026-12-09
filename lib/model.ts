@@ -1147,9 +1147,6 @@ export interface RadarEvidence {
     wf_origins: number;
     keep_gate: { brier: number; auc: number };
     kept_terms: string[];
-    means: number[];
-    stds: number[];
-    coefficients: { name: string; value: number }[];
   };
   value_terms: ValueTermEval[];
   odds_terms: OddsTermEval[];
@@ -1480,9 +1477,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       wf_origins: Math.ceil((pop.length - Math.floor(pop.length * ODDS_WF_TRAIN_FRAC)) / ODDS_WF_BLOCK),
       keep_gate: { brier: ODDS_KEEP_BRIER, auc: ODDS_KEEP_AUC },
       kept_terms: keptOdds,
-      means: oddsFit.means.map(round4),
-      stds: oddsFit.stds.map(round4),
-      coefficients: oddsFit.names.map((name, i) => ({ name, value: round4(oddsFit.beta[i] ?? 0) })),
     },
     value_terms: valueTerms,
     odds_terms: oddsTerms,
