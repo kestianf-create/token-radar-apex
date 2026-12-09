@@ -1,4 +1,4 @@
-// Comparable-evidence token launch radar, v2. Everything is derived from the sealed snapshot:
+// Comparable-evidence token launch radar, v3. Everything is derived from the sealed snapshot:
 // 758 rows are accounted for exactly; token-recorded protocols in independent form with a sane
 // market-cap/TVL ratio supply a robustly fitted log-log size curve; empirical-Bayes offsets carry
 // family and category evidence; a ridge logistic model prices the token-record pattern; a scenario
@@ -26,7 +26,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'quant-radar-2';
+export const MODEL_VERSION = 'quant-radar-3';
 const DAY_MS = 86_400_000;
 const HUBER_ITERATIONS = 8;
 const HUBER_C = 1.345;
@@ -35,6 +35,13 @@ const ODDS_LAMBDA = 1;
 const FAMILY_PRIOR_N = 32;
 const CATEGORY_PRIOR_N = 128;
 const ROLLING_MIN_TRAIN = 30;
+const ODDS_WF_TRAIN_FRAC = 0.6;
+const ODDS_WF_BLOCK = 15;
+// Minimum-effect complexity gate for odds forward selection: a tested term is kept
+// only when rolling-origin Brier falls by at least this much or rolling AUC rises by
+// at least this much — marginal held-out noise does not earn a parameter.
+const ODDS_KEEP_BRIER = 0.002;
+const ODDS_KEEP_AUC = 0.005;
 const BAND_WIDEN = 1.2;
 const BOOTSTRAP_ITERATIONS = 200;
 const UNKNOWN_AGE_DAYS = 365;
@@ -184,6 +191,7 @@ export interface UniverseAccounting {
   aside_bridge: number;
   aside_exchange: number;
   aside_versioned_wrapped: number;
+  never_ranked: { name: string; bucket: string; tvl_usd: number }[];
   odds_population: number;
   odds_positives: number;
 }
@@ -212,6 +220,12 @@ export function universeAccounting(snapshot: Snapshot): UniverseAccounting {
   const aside = snapshot.protocols.filter((p) => isPreToken(p) && !isIndependentPreToken(p));
   const buckets = { liquid_staking: 0, bridge: 0, exchange: 0, versioned_wrapped: 0 };
   for (const p of aside) buckets[setAsideBucket(p)]++;
+  const bucketLabel = { liquid_staking: 'liquid staking', bridge: 'bridge', exchange: 'exchange', versioned_wrapped: 'versioned/wrapped' } as const;
+  const neverRanked = aside
+    .slice()
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || a.slug.localeCompare(b.slug))
+    .slice(0, 6)
+    .map((p) => ({ name: p.name, bucket: bucketLabel[setAsideBucket(p)], tvl_usd: Math.round(p.tvl_usd) }));
   const pop = snapshot.protocols.filter((p) => p.listed_at !== null && (!isPreToken(p) || isIndependentPreToken(p)));
   return {
     total_rows: snapshot.protocols.length,
@@ -229,6 +243,7 @@ export function universeAccounting(snapshot: Snapshot): UniverseAccounting {
     aside_bridge: buckets.bridge,
     aside_exchange: buckets.exchange,
     aside_versioned_wrapped: buckets.versioned_wrapped,
+    never_ranked: neverRanked,
     odds_population: pop.length,
     odds_positives: pop.filter((p) => !isPreToken(p)).length,
   };
@@ -497,8 +512,10 @@ function rollingCoverage(comps: SnapshotProtocol[], asOf: string, spec: ValueSpe
 
 export interface OddsSpec {
   age: boolean;
+  age2: boolean;
   size: boolean;
   growth: boolean;
+  famtok: boolean;
   family: boolean;
   chains: boolean;
 }
@@ -512,10 +529,16 @@ interface OddsPopRow {
 export interface OddsFit {
   spec: OddsSpec;
   groups: string[];
+  famPos: Map<string, number>;
   beta: number[];
   means: number[];
   stds: number[];
   names: string[];
+}
+
+/** Family = the lowercase first hyphen-separated slug root: 'aave-v3' and 'aave' share the root 'aave'. */
+function slugRoot(slug: string): string {
+  return (slug.split('-')[0] ?? slug).toLowerCase();
 }
 
 function oddsPopulation(snapshot: Snapshot): OddsPopRow[] {
@@ -524,13 +547,19 @@ function oddsPopulation(snapshot: Snapshot): OddsPopRow[] {
     .map((p) => ({ p, age: ageDays(snapshot.as_of, p.listed_at) ?? 0, y: isPreToken(p) ? 0 : 1 }));
 }
 
-/** Continuous terms first (standardised), then evidence-group dummies omitting the first group. */
-function oddsFeatureRow(row: OddsPopRow, spec: OddsSpec, groups: string[]): number[] {
+/** Continuous terms first (standardised), then the binary family-token flag, then
+ * evidence-group dummies omitting the first group. `famtok` is 1 when another
+ * token-recorded row shares the slug root — computed inside each fit so training
+ * windows only see positives known to that window. */
+function oddsFeatureRow(row: OddsPopRow, spec: OddsSpec, groups: string[], famtok: number): number[] {
   const f: number[] = [];
-  if (spec.age) f.push(Math.log1p(row.age) / Math.log1p(MATURE_DAYS));
+  const a = Math.log1p(row.age) / Math.log1p(MATURE_DAYS);
+  if (spec.age) f.push(a);
+  if (spec.age2) f.push(a * a);
   if (spec.size) f.push(Math.log10(Math.max(row.p.tvl_usd, 1)));
   if (spec.growth) f.push(clamp(finite(row.p.change_7d, 0), -GROWTH_CLAMP, GROWTH_CLAMP) / GROWTH_CLAMP);
   if (spec.chains) f.push(Math.log1p(row.p.chains.length));
+  if (spec.famtok) f.push(famtok);
   if (spec.family) {
     const g = evidenceGroup(row.p.category);
     for (const grp of groups.slice(1)) f.push(g === grp ? 1 : 0);
@@ -539,23 +568,32 @@ function oddsFeatureRow(row: OddsPopRow, spec: OddsSpec, groups: string[]): numb
 }
 
 function oddsContinuousCount(spec: OddsSpec): number {
-  return (spec.age ? 1 : 0) + (spec.size ? 1 : 0) + (spec.growth ? 1 : 0) + (spec.chains ? 1 : 0);
+  return (spec.age ? 1 : 0) + (spec.age2 ? 1 : 0) + (spec.size ? 1 : 0) + (spec.growth ? 1 : 0) + (spec.chains ? 1 : 0);
 }
 
 function oddsFeatureNames(spec: OddsSpec, groups: string[]): string[] {
   const names = ['intercept'];
   if (spec.age) names.push('log age');
+  if (spec.age2) names.push('log age²');
   if (spec.size) names.push('log10 TVL');
   if (spec.growth) names.push('clamped 7d growth');
   if (spec.chains) names.push('log chain count');
+  if (spec.famtok) names.push('family token evidence');
   if (spec.family) for (const g of groups.slice(1)) names.push(`group: ${g}`);
   return names;
+}
+
+/** Family-token flag for a row against a fit's recorded-positive root counts. */
+function famtokOf(row: OddsPopRow, famPos: Map<string, number>): number {
+  return (famPos.get(slugRoot(row.p.slug)) ?? 0) - row.y > 0 ? 1 : 0;
 }
 
 /** Ridge logistic regression by damped Newton/IRLS iterations; means/stds come from the training rows. */
 function fitOdds(rows: OddsPopRow[], spec: OddsSpec): OddsFit {
   const groups = [...new Set(rows.map((r) => evidenceGroup(r.p.category)))].sort((a, b) => a.localeCompare(b));
-  const raw = rows.map((r) => oddsFeatureRow(r, spec, groups));
+  const famPos = new Map<string, number>();
+  if (spec.famtok) for (const r of rows) if (r.y === 1) famPos.set(slugRoot(r.p.slug), (famPos.get(slugRoot(r.p.slug)) ?? 0) + 1);
+  const raw = rows.map((r) => oddsFeatureRow(r, spec, groups, spec.famtok ? famtokOf(r, famPos) : 0));
   const ncont = oddsContinuousCount(spec);
   const means = new Array<number>(ncont).fill(0);
   const stds = new Array<number>(ncont).fill(1);
@@ -590,12 +628,12 @@ function fitOdds(rows: OddsPopRow[], spec: OddsSpec): OddsFit {
     for (let j = 0; j < pcols; j++) { beta[j]! += step[j]!; maxStep = Math.max(maxStep, Math.abs(step[j]!)); }
     if (maxStep < 1e-8) break;
   }
-  return { spec, groups, beta, means, stds, names: oddsFeatureNames(spec, groups) };
+  return { spec, groups, famPos, beta, means, stds, names: oddsFeatureNames(spec, groups) };
 }
 
 export function predictTokenOdds(fit: OddsFit, p: SnapshotProtocol, age: number | null): number {
   const row: OddsPopRow = { p, age: age ?? UNKNOWN_AGE_DAYS, y: 0 };
-  const f = oddsFeatureRow(row, fit.spec, fit.groups);
+  const f = oddsFeatureRow(row, fit.spec, fit.groups, fit.spec.famtok ? famtokOf(row, fit.famPos) : 0);
   const x = [1, ...f.map((v, j) => (j < fit.means.length ? (v - fit.means[j]!) / fit.stds[j]! : v))];
   const eta = clamp(x.reduce((s, v, j) => s + v * fit.beta[j]!, 0), -25, 25);
   return 1 / (1 + Math.exp(-eta));
@@ -616,10 +654,12 @@ export interface OddsTermEval {
 
 const ODDS_TERM_ORDER: { term: string; label: string; key: keyof OddsSpec }[] = [
   { term: 'base', label: 'base rate', key: 'age' },
-  { term: 'age', label: '+ age', key: 'age' },
+  { term: 'age', label: '+ log age', key: 'age' },
+  { term: 'age2', label: '+ age² curvature', key: 'age2' },
   { term: 'size', label: '+ size', key: 'size' },
   { term: 'growth', label: '+ 7d growth', key: 'growth' },
-  { term: 'family', label: '+ family', key: 'family' },
+  { term: 'famtok', label: '+ family token evidence', key: 'famtok' },
+  { term: 'family', label: '+ family groups', key: 'family' },
   { term: 'chains', label: '+ chain count', key: 'chains' },
 ];
 
@@ -663,12 +703,19 @@ function evalOddsVariant(rows: OddsPopRow[], spec: OddsSpec): OddsMetrics {
   };
   const fa = fold(0);
   const fb = fold(1);
+  // rolling-origin: fit on the first 60% of the chronological order, then repeatedly
+  // refit and score the next ODDS_WF_BLOCK rows, aggregating every out-of-sample call
   const ordered = rows.slice().sort((a2, b2) => (a2.p.listed_at ?? '').localeCompare(b2.p.listed_at ?? '') || a2.p.slug.localeCompare(b2.p.slug));
-  const cut = Math.floor(ordered.length * 0.6);
-  const fit = fitOdds(ordered.slice(0, cut), spec);
-  const testRows = ordered.slice(cut);
-  const ps = testRows.map((r) => predictTokenOdds(fit, r.p, r.age));
-  const ys = testRows.map((r) => r.y);
+  const cut = Math.floor(ordered.length * ODDS_WF_TRAIN_FRAC);
+  const ps: number[] = [];
+  const ys: number[] = [];
+  for (let k = cut; k < ordered.length; k += ODDS_WF_BLOCK) {
+    const fit = fitOdds(ordered.slice(0, k), spec);
+    for (const r of ordered.slice(k, k + ODDS_WF_BLOCK)) {
+      ps.push(predictTokenOdds(fit, r.p, r.age));
+      ys.push(r.y);
+    }
+  }
   return {
     foldBrierA: fa.b, foldAucA: fa.a,
     foldBrierB: fb.b, foldAucB: fb.a,
@@ -676,23 +723,31 @@ function evalOddsVariant(rows: OddsPopRow[], spec: OddsSpec): OddsMetrics {
   };
 }
 
-const NO_ODDS_TERMS: OddsSpec = { age: false, size: false, growth: false, family: false, chains: false };
+const NO_ODDS_TERMS: OddsSpec = { age: false, age2: false, size: false, growth: false, famtok: false, family: false, chains: false };
 
 // ---------------------------------------------------------------- farm economics
 
 export type Verdict = 'FARM' | 'MARGINAL' | 'SKIP';
 
+export interface FarmScenario {
+  cap_usd: number;
+  drop_share: number;
+  horizon_weeks: number;
+}
+
+export const DEFAULT_FARM_SCENARIO: FarmScenario = { cap_usd: 10_000, drop_share: 0.08, horizon_weeks: 12 };
+
 export interface FarmEconomics {
   capital_usd: number;
   drop_share: number;
   horizon_weeks: number;
-  hold_days: number;
-  active_days: number;
   tx_fee_usd: number;
   gross_reward_usd: number;
   fees_usd: number;
+  benchmark_carry_usd: number;
+  net_after_fees_usd: number;
+  net_after_benchmark_usd: number;
   hours: number;
-  net_reward_usd: number;
   net_per_hour_usd: number;
   verdict: Verdict;
 }
@@ -721,41 +776,32 @@ function txFeeForChains(chains: string[]): number {
   return Math.min(...chains.map(chainTxFee));
 }
 
-function holdDaysFor(age: number | null, change: number | null): number {
-  if (change !== null && change > 15) return 21;
-  if (age === null) return 35;
-  if (age < 180) return 56;
-  if (age < 365) return 42;
-  return 28;
-}
-
-function activeDaysFor(holdDays: number): number {
-  return Math.min(8, Math.max(4, Math.round(holdDays / 7) + 1));
-}
-
-/** Scenario economics: a scalable allocation, 8% community share over 12 weeks, priced by chain fees. */
-export function farmEconomics(p: SnapshotProtocol, age: number | null, impliedUsd: number): FarmEconomics {
-  const capital = Math.min(10_000, p.tvl_usd * 0.0002);
-  const hold = holdDaysFor(age, p.change_7d);
-  const activeDays = activeDaysFor(hold);
+/** Scenario economics: a scalable allocation, a community-drop share over a weekly-activity
+ * horizon. One meaningful action per week plus entry and exit prices the fee budget; hands-on
+ * time is 45min setup/exit plus 10min per week. Verdict hurdles: the net must beat a 4% annual
+ * cash benchmark AND reach $25/hour of hands-on time. */
+export function farmEconomics(p: SnapshotProtocol, impliedUsd: number, scenario: FarmScenario = DEFAULT_FARM_SCENARIO): FarmEconomics {
+  const capital = Math.min(scenario.cap_usd, p.tvl_usd * 0.0002);
   const txFee = txFeeForChains(p.chains);
-  const gross = impliedUsd * 0.08 * (capital / (p.tvl_usd + capital));
-  const fees = (activeDays + 2) * txFee;
-  const hours = 0.75 + 0.17 + (12 * 10) / 60 + (activeDays * 5) / 60;
-  const net = gross - fees;
-  const nph = net / hours;
-  const verdict: Verdict = nph >= 25 ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP';
+  const gross = impliedUsd * scenario.drop_share * (capital / (p.tvl_usd + capital));
+  const fees = (scenario.horizon_weeks + 2) * txFee;
+  const hours = 0.75 + (scenario.horizon_weeks * 10) / 60;
+  const benchmark = capital * 0.04 * (scenario.horizon_weeks / 52);
+  const netFees = gross - fees;
+  const netBench = netFees - benchmark;
+  const nph = netFees / hours;
+  const verdict: Verdict = netBench > 0 && nph >= 25 ? 'FARM' : netFees > 0 ? 'MARGINAL' : 'SKIP';
   return {
     capital_usd: round2(capital),
-    drop_share: 0.08,
-    horizon_weeks: 12,
-    hold_days: hold,
-    active_days: activeDays,
+    drop_share: scenario.drop_share,
+    horizon_weeks: scenario.horizon_weeks,
     tx_fee_usd: txFee,
     gross_reward_usd: round2(gross),
     fees_usd: round2(fees),
+    benchmark_carry_usd: round2(benchmark),
+    net_after_fees_usd: round2(netFees),
+    net_after_benchmark_usd: round2(netBench),
     hours: round2(hours),
-    net_reward_usd: round2(net),
     net_per_hour_usd: round2(nph),
     verdict,
   };
@@ -788,49 +834,49 @@ function coreAction(p: SnapshotProtocol, capital: string, chain: string): { acti
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
   if (c.includes('risk curator') || c.includes('allocator') || c.includes('liquidity manager')) return {
-    action: `Deposit ${capital} of USDC or the chain's blue-chip asset into one ${name} vault on ${chain}; choose the vault with the deepest withdrawal liquidity rather than the highest advertised yield.`,
-    recurring: `Rebalance or add $25 once a week, and keep the vault receipt in the same wallet so the usage history is continuous.`,
-    unwind: `Test a small withdrawal before the position grows; if the vault has a queue, record the exit delay and keep enough liquid funds outside it.`,
+    action: `Deposit ${capital} of USDC or the chain's blue-chip asset into one ${name} vault on ${chain}; pick the deepest withdrawal liquidity, not the highest advertised yield.`,
+    recurring: `Rebalance or add $25 once a week, keeping the vault receipt in this wallet so the usage history stays continuous.`,
+    unwind: `Test a small withdrawal before the position grows; if the vault queues exits, record the delay and keep liquid funds outside it.`,
   };
   if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return {
-    action: `Supply ${capital} of USDC or a liquid blue-chip asset to ${name} on ${chain}; if the market permits it, borrow no more than 20% loan-to-value to create a second measurable interaction.`,
-    recurring: `Repay a small amount or supply $25 each week, keeping utilisation and liquidation price checked before every transaction.`,
-    unwind: `Repay the borrow first, then withdraw the collateral in two steps so one successful exit path is proven.`,
+    action: `Supply ${capital} of USDC or a blue-chip asset to ${name} on ${chain}; if permitted, borrow under 20% loan-to-value for a second measurable interaction.`,
+    recurring: `Repay a little or supply $25 each week, checking utilisation and liquidation price before every transaction.`,
+    unwind: `Repay the borrow first, then withdraw the collateral in two steps so one full exit path is proven.`,
   };
   if (c.includes('dex') || c.includes('yield') || c.includes('farm')) return {
-    action: `Add ${capital} of liquidity to a major ${name} pool on ${chain}, preferring a stable or blue-chip pair with real volume over a narrow incentivised pair.`,
-    recurring: `Claim or reinvest rewards once a week if the app has them; otherwise make a small liquidity adjustment so the wallet stays active.`,
-    unwind: `Remove a small slice first and measure slippage; keep the rest only while impermanent loss stays acceptable.`,
+    action: `Add ${capital} of liquidity to a major ${name} pool on ${chain}, preferring a stable or blue-chip pair with real volume.`,
+    recurring: `Claim or reinvest rewards weekly if the app has them; otherwise make a small liquidity adjustment to stay active.`,
+    unwind: `Remove a small slice first to measure slippage; keep the rest only while impermanent loss stays acceptable.`,
   };
   if (c.includes('derivative') || c.includes('perpetual') || c.includes('basis')) return {
-    action: `Deposit ${capital} of margin on ${name} and open a small hedged position on ${chain}; keep leverage low enough that fees and funding cannot force the position closed.`,
-    recurring: `Adjust or close and reopen one small position each week, recording funding, fees and fill quality rather than chasing volume.`,
-    unwind: `Close the hedge during liquid hours, withdraw margin in a small test first, and keep a fee buffer for the final exit.`,
+    action: `Deposit ${capital} of margin on ${name} and open a small hedged position on ${chain}; keep leverage low enough that fees and funding cannot force a close.`,
+    recurring: `Adjust or close-and-reopen one small position weekly, recording funding, fees and fill quality.`,
+    unwind: `Close the hedge in liquid hours, test-withdraw a little margin first, and keep a fee buffer for the exit.`,
   };
   if (c.includes('rwa')) return {
-    action: `Mint or buy ${capital} of the yield asset issued through ${name} on ${chain}, using the asset with the clearest redemption terms.`,
-    recurring: `Hold it in the farming wallet and make one small transfer, mint or redemption check each week where the protocol permits.`,
-    unwind: `Read the redemption window before entering; test redemption with a small amount and treat the rest as illiquid until it clears.`,
+    action: `Mint or buy ${capital} of the yield asset issued through ${name} on ${chain}, choosing the asset with the clearest redemption terms.`,
+    recurring: `Hold it in the farming wallet and make one small transfer, mint or redemption check each week where permitted.`,
+    unwind: `Read the redemption window before entering; test a small redemption and treat the rest as illiquid until it clears.`,
   };
   if (c.includes('prediction')) return {
-    action: `Fund ${name} with ${capital} and take one small, clearly priced market position rather than spreading dust across illiquid markets.`,
-    recurring: `Review the position weekly and make one small trade only when the price has moved enough to cover fees and spread.`,
-    unwind: `Exit before resolution if liquidity is thin; otherwise redeem winnings promptly and withdraw the remaining balance.`,
+    action: `Fund ${name} with ${capital} and take one small, clearly priced position instead of spreading dust across illiquid markets.`,
+    recurring: `Review the position weekly; trade only when the price has moved enough to cover fees and spread.`,
+    unwind: `Exit before resolution if liquidity is thin; otherwise redeem promptly and withdraw the balance.`,
   };
   if (c.includes('chain') || c.includes('payment')) return {
     action: `Move ${capital} onto ${name} on ${chain} and use its main payment, staking or application flow once with a fresh wallet.`,
-    recurring: `Make one small transfer or application interaction each week from the same wallet, keeping the amount large enough to be meaningful but not risky.`,
-    unwind: `Keep a small native-token reserve for the exit transaction and test the bridge or withdrawal path before the final deadline.`,
+    recurring: `Make one small transfer or app interaction each week from the same wallet — meaningful but not risky.`,
+    unwind: `Keep a native-token reserve for the exit transaction and test the bridge or withdrawal path early.`,
   };
   if (c.includes('insurance')) return {
-    action: `Buy ${capital} of cover or provide a small amount of cover capital through ${name} on ${chain}, reading the policy trigger before confirming.`,
+    action: `Buy ${capital} of cover or provide small cover capital through ${name} on ${chain}, reading the policy trigger before confirming.`,
     recurring: `Review coverage weekly and renew, adjust or withdraw a small amount so the account shows repeated use.`,
-    unwind: `Let cover expire or withdraw in a small test first; never assume the policy token is liquid.`,
+    unwind: `Let cover expire or test a small withdrawal first; never assume the policy token is liquid.`,
   };
   return {
-    action: `Deposit or use ${capital} through ${name}'s main product on ${chain}, choosing the flow the app itself presents as primary.`,
-    recurring: `Repeat one real product action each week from the same wallet, sized around $25 when the protocol allows it.`,
-    unwind: `Test a small withdrawal or exit before scaling up, and keep records of queues, fees and slippage.`,
+    action: `Deposit or use ${capital} through ${name}'s main product on ${chain}, using the flow the app itself presents as primary.`,
+    recurring: `Repeat one real product action each week from the same wallet, sized near $25 when allowed.`,
+    unwind: `Test a small withdrawal or exit before scaling up; record queues, fees and slippage.`,
   };
 }
 
@@ -839,58 +885,67 @@ function stepText(step: FarmStep): string {
   return s.length > 600 ? `${s.slice(0, 596)}...` : s;
 }
 
-/** Concrete plans derive from category, chain, TVL, momentum and age. No protocol is hand-picked. */
-export function farmSteps(p: SnapshotProtocol, age: number | null, capitalUsd: number): string[] {
+/** Concrete plans derive from category, chain, TVL and momentum. The cadence matches the
+ * scenario economics: one meaningful action per week over the horizon plus entry and exit. */
+export function farmSteps(p: SnapshotProtocol, capitalUsd: number, horizonWeeks = DEFAULT_FARM_SCENARIO.horizon_weeks): string[] {
   const chain = chainOf(p);
   const capital = usd(capitalUsd);
-  const hold = holdDaysFor(age, p.change_7d);
-  const activeDays = activeDaysFor(hold);
   const gas = gasFor(p);
   const core = coreAction(p, capital, chain);
   const momentum = p.change_7d === null ? ''
-    : p.change_7d >= 10 ? ` TVL is up ${round4(p.change_7d)}% in 7 days, so more wallets are likely competing for the same allocation — early continuous use matters more than size.`
-    : p.change_7d <= -10 ? ` TVL is down ${round4(p.change_7d)}% in 7 days; keep the position at the small end of your range and review the outflows weekly before adding.`
+    : p.change_7d >= 10 ? ` TVL up ${round4(p.change_7d)}% in 7 days — rising competition; early continuous use beats size.`
+    : p.change_7d <= -10 ? ` TVL down ${round4(p.change_7d)}% in 7 days — stay small and review outflows weekly before adding.`
     : '';
   return [
     {
-      action: `Create a fresh farming wallet for ${p.name}, write down its address, and fund it only with money you can risk; keep the seed phrase offline and never reuse a wallet that holds treasury funds.`,
-      cost: `nothing beyond the network's first activation cost, usually ${gas}`,
-      time: '8 minutes',
+      action: `Open ${p.name} only via its verified site or a link its official docs publish, and confirm the app or contract address on that page — never a link from a message, ad or search.`,
+      cost: 'no cost — it guards against a spoofed contract',
+      time: '5 minutes, once',
+    },
+    {
+      action: `Create a fresh farming wallet for ${p.name}; keep the seed phrase offline and fund only risk capital plus gas — ${gas} on ${chain}.`,
+      cost: `gas funding at ${gas}`,
+      time: '10 minutes',
     },
     {
       action: core.action,
-      cost: `${capital} of scenario capital plus ${gas}`,
-      time: '20 minutes for the first transaction',
+      cost: `${capital} plus ${gas}`,
+      time: '20 min for the first transaction',
+    },
+    {
+      action: `Before scaling up, log the baseline: wallet, chain (${chain}), the ${p.name} position, its first transaction hash and cost basis — every later action and exit reconciles to it.`,
+      cost: 'no cost',
+      time: '5 minutes after the first transaction',
     },
     {
       action: core.recurring,
-      cost: `about $25 of optional added capital plus ${gas} each week`,
+      cost: `one transaction weekly at ${gas}`,
       time: '10 minutes each week',
     },
     {
-      action: `Keep the position active for at least ${hold} days; longer continuous use is more legible than one large same-day transaction, and this window gives the protocol time to record more than one interaction.${momentum}`,
-      cost: `the ${capital} position remains exposed to protocol and market risk`,
-      time: `${hold} days`,
+      action: `One meaningful action a week for all ${horizonWeeks} weeks — steady cadence beats a same-day burst and is what the scenario prices.${momentum}`,
+      cost: `${capital} exposed to protocol and market risk`,
+      time: `${horizonWeeks} weeks`,
     },
     {
-      action: `Be active on at least ${activeDays} separate days inside the ${hold}-day window — a deposit, a claim, a small trade or a withdrawal each counts once; allocation programs that score wallets weight distinct days and repeated use over a single large deposit.`,
-      cost: `${gas} per active day, ${activeDays} days or more`,
-      time: `${activeDays} short sessions spread over the window`,
-    },
-    {
-      action: `Once a week open ${p.name}'s own app, documentation or points page from its verified site and record whether it publishes points, roles, quests or usage tiers; do not assume a token or an airdrop exists.`,
-      cost: 'no transaction cost; never pay a third party claiming to unlock a reward',
+      action: `Weekly, open ${p.name}'s app, docs or points page via its verified site; record any points, roles or tiers, check TVL drift against the exit rule, and never pay a third party for rewards.`,
+      cost: 'no transaction cost',
       time: '5 minutes each week',
     },
     {
       action: core.unwind,
-      cost: `one small test exit plus ${gas}`,
-      time: `15 minutes now, then the protocol's own withdrawal window`,
+      cost: `test exit plus ${gas}`,
+      time: `15 minutes, then the protocol's withdrawal window`,
     },
     {
-      action: `Maintain a farm log with wallet, chain, transaction hashes, dates, capital, fees and the reason each action was taken; review it before adding money and stop if the product, contract or withdrawal terms change. Amounts in this plan are a scalable scenario allocation sized for comparison, not financial advice.`,
+      action: `Log each session — date, hash, fee, reason — and review before adding; stop if the product or withdrawal terms change. Amounts are a scalable scenario allocation, not financial advice.`,
       cost: 'no capital cost',
-      time: '5 minutes after every session',
+      time: '5 minutes after each session',
+    },
+    {
+      action: `After the final ${p.name} withdrawal, revoke unneeded approvals on ${chain} via the wallet/explorer approval checker, reconcile the ledger, and archive it as the evidence file.`,
+      cost: `${gas} per revocation`,
+      time: '15 min once the exit completes',
     },
   ].map(stepText);
 }
@@ -933,13 +988,15 @@ function bootstrapRanks(
 
 export interface FarmEcon {
   capital_usd: number;
-  hold_days: number;
-  active_days: number;
+  drop_share: number;
+  horizon_weeks: number;
   tx_fee_usd: number;
   gross_reward_usd: number;
   fees_usd: number;
+  benchmark_carry_usd: number;
+  net_after_fees_usd: number;
+  net_after_benchmark_usd: number;
   hours: number;
-  net_reward_usd: number;
   net_per_hour_usd: number;
   verdict: Verdict;
 }
@@ -999,13 +1056,15 @@ export interface RadarRow {
   comp_family_n: number;
   comp_category_n: number;
   capital_usd: number;
-  hold_days: number;
-  active_days: number;
+  drop_share: number;
+  horizon_weeks: number;
   tx_fee_usd: number;
   gross_reward_usd: number;
   fees_usd: number;
+  benchmark_carry_usd: number;
+  net_after_fees_usd: number;
+  net_after_benchmark_usd: number;
   hours: number;
-  net_reward_usd: number;
   net_per_hour_usd: number;
   verdict: Verdict;
   farm_steps: string[];
@@ -1027,9 +1086,12 @@ export interface LiveRow {
 export interface ComparableRef {
   slug: string;
   name: string;
+  category: string | null;
   mcap_usd: number;
   tvl_usd: number;
   ratio: number;
+  loo_cap_usd: number;
+  loo_miss: number;
 }
 
 export interface GroupEvidence {
@@ -1045,6 +1107,7 @@ export interface RadarData {
   source: string;
   floor_usd: number;
   model_version: string;
+  exit_weekly_drop_pct: number;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -1057,6 +1120,7 @@ export interface RadarData {
 export interface RadarEvidence {
   as_of: string;
   model_version: string;
+  exit_weekly_drop_pct: number;
   accounting: UniverseAccounting;
   value_model: {
     comps: number;
@@ -1078,6 +1142,10 @@ export interface RadarEvidence {
     population: number;
     positives: number;
     base_rate: number;
+    wf_train_frac: number;
+    wf_block: number;
+    wf_origins: number;
+    keep_gate: { brier: number; auc: number };
     kept_terms: string[];
     means: number[];
     stds: number[];
@@ -1099,8 +1167,28 @@ export interface RadarEvidence {
     ranks_monotonic: boolean;
     watchlist_covered: number;
     watchlist_size: number;
+    implied_sum_usd: number;
     checksum: string;
   };
+}
+
+/** Leave-one-out held-out prediction for every usable comp under the final spec: the cap the
+ * model would have given it unseen, and the fold it missed by. Stored once for peer evidence. */
+function looCompPredictions(comps: SnapshotProtocol[], asOf: string, spec: ValueSpec): Map<string, { cap: number; miss: number }> {
+  const out = new Map<string, { cap: number; miss: number }>();
+  comps.forEach((p, i) => {
+    const fit = fitValueModel(comps.filter((_, j) => j !== i), asOf, spec);
+    const pred = predictLogCap(fit, p, ageDays(asOf, p.listed_at));
+    const actual = Math.log10(Math.max(p.mcap_usd ?? 1, 1));
+    out.set(p.slug, { cap: Math.pow(10, pred), miss: Math.pow(10, Math.abs(pred - actual)) });
+  });
+  return out;
+}
+
+/** Snapshot-wide 5th-percentile 7d TVL change — the worst-week tail a weekly exit check should trip on. */
+function exitWeeklyDropPct(snapshot: Snapshot): number {
+  const changes = snapshot.protocols.map((p) => p.change_7d).filter((c): c is number => c !== null).sort((a, b) => a - b);
+  return round4(quantile(changes, 0.05) ?? 0);
 }
 
 function liveRows(snapshot: Snapshot): LiveRow[] {
@@ -1168,7 +1256,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const honesty = rollingCoverage(comps, asOf, FINAL_VALUE_SPEC);
 
   // ---- odds model: forward term selection on walk-forward evidence; each row tests
-  // its term on top of the terms already retained, and is kept only if held-out quality improves
+  // its term on top of the terms already retained, and is kept only if the held-out
+  // gain clears the minimum-effect gate (rolling Brier -0.002 or rolling AUC +0.005)
   const pop = oddsPopulation(snapshot);
   const finalOddsSpec: OddsSpec = { ...NO_ODDS_TERMS };
   const oddsTerms: OddsTermEval[] = [];
@@ -1185,7 +1274,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       const trial = { ...finalOddsSpec, [t.key]: true };
       const m = evalOddsVariant(pop, trial);
       const improved = m.wfAuc > best.wfAuc + 1e-9 || m.wfBrier < best.wfBrier - 1e-9;
-      if (improved) {
+      const kept = best.wfBrier - m.wfBrier >= ODDS_KEEP_BRIER || m.wfAuc - best.wfAuc >= ODDS_KEEP_AUC;
+      if (kept) {
         finalOddsSpec[t.key] = true;
         best = m;
       }
@@ -1194,7 +1284,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         fold_brier: [round4(m.foldBrierA), round4(m.foldBrierB)],
         fold_auc: [round4(m.foldAucA), round4(m.foldAucB)],
         wf_brier: round4(m.wfBrier), wf_auc: round4(m.wfAuc),
-        improved, kept: improved,
+        improved, kept,
       });
     }
   }
@@ -1235,9 +1325,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     `${asOf}|${MODEL_VERSION}|rank-range`,
   );
 
+  const exitDropPct = exitWeeklyDropPct(snapshot);
+  const looPreds = looCompPredictions(comps, asOf, FINAL_VALUE_SPEC);
+
   const board: BoardRow[] = scored.map((s, i) => {
     const band = (q: number) => Math.max(1, Math.round(Math.pow(10, s.predLog + q)));
-    const econ = farmEconomics(s.p, s.age, s.implied);
+    const econ = farmEconomics(s.p, s.implied);
     const rr = boot.get(s.p.slug) ?? { p10: i + 1, p90: i + 1 };
     return {
       rank: i + 1,
@@ -1268,17 +1361,19 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       comp_category_n: compCatN.get(s.p.category ?? '(none)') ?? 0,
       econ: {
         capital_usd: econ.capital_usd,
-        hold_days: econ.hold_days,
-        active_days: econ.active_days,
+        drop_share: econ.drop_share,
+        horizon_weeks: econ.horizon_weeks,
         tx_fee_usd: econ.tx_fee_usd,
         gross_reward_usd: econ.gross_reward_usd,
         fees_usd: econ.fees_usd,
+        benchmark_carry_usd: econ.benchmark_carry_usd,
+        net_after_fees_usd: econ.net_after_fees_usd,
+        net_after_benchmark_usd: econ.net_after_benchmark_usd,
         hours: econ.hours,
-        net_reward_usd: econ.net_reward_usd,
         net_per_hour_usd: econ.net_per_hour_usd,
         verdict: econ.verdict,
       },
-      farm_steps: farmSteps(s.p, s.age, econ.capital_usd),
+      farm_steps: farmSteps(s.p, econ.capital_usd),
     };
   });
 
@@ -1298,13 +1393,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       examples: members
         .slice()
         .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || a.slug.localeCompare(b.slug))
-        .slice(0, 6)
+        .slice(0, 10)
         .map((c) => ({
           slug: c.slug,
           name: c.name,
+          category: c.category,
           mcap_usd: c.mcap_usd ?? 0,
           tvl_usd: c.tvl_usd,
           ratio: round4((c.mcap_usd ?? 0) / c.tvl_usd),
+          loo_cap_usd: Math.max(1, Math.round(looPreds.get(c.slug)?.cap ?? 0)),
+          loo_miss: round4(looPreds.get(c.slug)?.miss ?? 1),
         })),
     };
   });
@@ -1324,6 +1422,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
+    exit_weekly_drop_pct: exitDropPct,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
@@ -1336,9 +1435,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       value_p10_usd: r.value_p10_usd, value_p25_usd: r.value_p25_usd, value_p75_usd: r.value_p75_usd, value_p90_usd: r.value_p90_usd,
       rank_p10: r.rank_p10, rank_p90: r.rank_p90,
       comp_family_n: r.comp_family_n, comp_category_n: r.comp_category_n,
-      capital_usd: r.econ.capital_usd, hold_days: r.econ.hold_days, active_days: r.econ.active_days,
+      capital_usd: r.econ.capital_usd, drop_share: r.econ.drop_share, horizon_weeks: r.econ.horizon_weeks,
       tx_fee_usd: r.econ.tx_fee_usd, gross_reward_usd: r.econ.gross_reward_usd, fees_usd: r.econ.fees_usd,
-      hours: r.econ.hours, net_reward_usd: r.econ.net_reward_usd, net_per_hour_usd: r.econ.net_per_hour_usd,
+      benchmark_carry_usd: r.econ.benchmark_carry_usd,
+      net_after_fees_usd: r.econ.net_after_fees_usd, net_after_benchmark_usd: r.econ.net_after_benchmark_usd,
+      hours: r.econ.hours, net_per_hour_usd: r.econ.net_per_hour_usd,
       verdict: r.econ.verdict, farm_steps: r.farm_steps,
     })),
     live,
@@ -1349,6 +1450,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const evidence: RadarEvidence = {
     as_of: snapshot.as_of,
     model_version: MODEL_VERSION,
+    exit_weekly_drop_pct: exitDropPct,
     accounting,
     value_model: {
       comps: comps.length,
@@ -1373,6 +1475,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       population: pop.length,
       positives: pop.filter((r) => r.y === 1).length,
       base_rate: round4(pop.filter((r) => r.y === 1).length / Math.max(pop.length, 1)),
+      wf_train_frac: ODDS_WF_TRAIN_FRAC,
+      wf_block: ODDS_WF_BLOCK,
+      wf_origins: Math.ceil((pop.length - Math.floor(pop.length * ODDS_WF_TRAIN_FRAC)) / ODDS_WF_BLOCK),
+      keep_gate: { brier: ODDS_KEEP_BRIER, auc: ODDS_KEEP_AUC },
       kept_terms: keptOdds,
       means: oddsFit.means.map(round4),
       stds: oddsFit.stds.map(round4),
@@ -1394,6 +1500,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ranks_monotonic: board.every((r, i) => r.rank === i + 1),
       watchlist_covered: snapshot.watchlist.filter((s) => boardSlugs.has(s)).length,
       watchlist_size: snapshot.watchlist.length,
+      implied_sum_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
       checksum: boardChecksum(board),
     },
   };
